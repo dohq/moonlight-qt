@@ -311,6 +311,7 @@ TraceValueKind traceValueKind(const QByteArray& name)
     static const QSet<QByteArray> booleanColumns {
         "native_scheduled_presentation",
         "decode_readiness_observed",
+        "decode_completion_exact",
         "prepared_ahead",
         "flip_protection_checked",
         "flip_protection_pending",
@@ -1764,6 +1765,11 @@ struct Metrics {
     Vrr13::InputGoalBuffer::Stats simulatedInputPercentile;
     double simulatedInputBufferSumUs = 0;
     uint64_t simulatedInputBufferRows = 0;
+    uint64_t forecastGrowths = 0;
+    uint64_t lastPacingSampleUs = 0;
+    uint64_t qualifiedPacingUs = 0, pacingAtGoalUs = 0;
+    double closingPacingPercent = 0;
+    bool previousPacingQualified = false;
 
     uint64_t delivered = 0;
     uint64_t preparedAheadFrames = 0;
@@ -5716,6 +5722,13 @@ QJsonObject summaryObject(const Metrics& metrics, qint64 elapsedMs,
 
     QJsonObject simulation;
     simulation["model"] = kReplayModel;
+    if (metrics.lastPacingSampleUs) {
+        simulation["pacing_score"] = QJsonObject{
+            {"closing_percent", metrics.closingPacingPercent},
+            {"qualified_us", qint64(metrics.qualifiedPacingUs)},
+            {"at_goal_us", qint64(metrics.pacingAtGoalUs)},
+            {"forecast_growths", qint64(metrics.forecastGrowths)}};
+    }
     QJsonObject smoothnessFeedback;
     const auto& feedback = metrics.lastFeedbackDecision;
     smoothnessFeedback["protection_us"] = double(feedback.smoothnessProtectionUs);
@@ -11094,7 +11107,8 @@ int main(int argc, char* argv[])
                 // post-wait readiness observations, including its first row.
                 true, true,
                 optionalUnsignedField(fields, traceColumn("decode_readiness_observed")) != 0,
-                traceColumn("decode_readiness_observed") >= 0);
+                traceColumn("decode_readiness_observed") >= 0,
+                optionalUnsignedField(fields, traceColumn("decode_completion_exact")) != 0);
         const auto stageField = [&](const char* name) {
             return optionalUnsignedField(fields, traceColumn(name));
         };
@@ -11930,8 +11944,13 @@ int main(int argc, char* argv[])
             QJsonObject capturedControllerSnapshot;
             for (const QString& path : vrrReplayParameterNames()) {
                 if (!path.startsWith("controller.")) continue;
+                const QString name = path.section('.', 1, 1);
                 const auto column = columns.capturedParameterColumns.find(path);
                 if (column == columns.capturedParameterColumns.end()) {
+                    if (vrrCaptureDefaultsControllerFieldToZero(name)) {
+                        capturedControllerSnapshot.insert(name, 0);
+                        continue;
+                    }
                     std::fprintf(stderr, "Schema 6 trace is missing captured controller parameter: %s\n", qPrintable(path));
                     return 1;
                 }
@@ -11941,7 +11960,7 @@ int main(int argc, char* argv[])
                     std::fprintf(stderr, "Schema 6 trace has an inexact captured controller parameter: %s\n", qPrintable(path));
                     return 1;
                 }
-                capturedControllerSnapshot.insert(path.section('.', 1, 1), static_cast<double>(capturedValue));
+                capturedControllerSnapshot.insert(name, static_cast<double>(capturedValue));
             }
             if (!applyVrrReplayControllerSnapshot(capturedControllerSnapshot, capturedParameters, error)) {
                 std::fprintf(stderr, "Schema 6 trace has invalid captured parameters: %s\n", qPrintable(error));
@@ -11954,6 +11973,7 @@ int main(int argc, char* argv[])
             serializedStartSeedUs = capturedParameters.playoutDelayStartSeedUs;
             if (parser.isSet(restoredStartSeedOption)) {
                 capturedParameters.playoutDelayStartSeedUs = restoredStartSeedUs;
+                capturedParameters.playoutDelayStartSeedValid = capturedParameters.playoutVrr18IntervalFeedback >= Vrr18ZeroReserve;
                 std::fprintf(stderr,
                     "Startup input reconstructed explicitly: serialized start-delay seed=%llu us, restored=%llu us; original decision audits remain active\n",
                     (unsigned long long)serializedStartSeedUs,
@@ -11966,8 +11986,6 @@ int main(int argc, char* argv[])
             }
             capturedConfig.latencyMode = int(unsignedField(fields, latencyModeColumn));
             capturedConfig.smoothFrameTiming = capturedParameters.playoutSmoothingGainPerMille != 0;
-            capturedConfig.absorbMicrostutter =
-                capturedConfig.smoothFrameTiming && capturedParameters.smoothingMode == 7;
             if (capturedParameters.playoutIntervalToleranceUs != 0) {
                 // The explicit tolerance identifies customizable sessions. Replay
                 // their actual values rather than guessing the last preset name.
@@ -12001,6 +12019,7 @@ int main(int argc, char* argv[])
                 // The start seed came from this machine's cache, not policy.
                 scenario.controller.playoutDelayStartSeedUs =
                     capturedParameters.playoutDelayStartSeedUs;
+                scenario.controller.playoutDelayStartSeedValid = capturedParameters.playoutDelayStartSeedValid;
                 if (scenario.controllerFromSession &&
                         !scenario.controllerOverrides.isEmpty()) {
                     QString overrideError;
@@ -12904,7 +12923,11 @@ int main(int argc, char* argv[])
                          rtpTimestamp,
                          unsignedField(fields, columns.rtpValid) != 0,
                          decoderOutputUs);
-        frame.noteGpuReadyUs(decodeCompleteUs);
+        // A completion the backend timestamped is the completion itself;
+        // otherwise the column is the time the worker collected the frame.
+        if (optionalUnsignedField(fields, traceColumn("decode_completion_exact")) != 0)
+            frame.noteDecodeCompletedUs(decodeCompleteUs);
+        else frame.noteGpuReadyUs(decodeCompleteUs);
         const uint64_t lostPackets = optionalUnsignedField(fields, traceColumn("lost_packets"));
         if (lostPackets > UINT32_MAX) {
             std::fprintf(stderr, "Packet loss input exceeds uint32 on frame %d\n", frameNumber);
@@ -14266,6 +14289,11 @@ int main(int argc, char* argv[])
                     deviceRemovalSentinelAllowed) ? 0 : 1;
         }
         if (gpuReadyWaitOperationObserved) {
+            // Scheduled Composition can verify the render fence after the
+            // native call. Historical deferred waits completed before it.
+            const uint64_t compositionEnqueueEndUs =
+                nativeScheduledLifecycle && nativeBackendDeclared &&
+                nativeBackend == kNativeBackendComposition ? nativePresentEndUs : 0;
             bool gpuReadyOrderValid =
                 gpuReadyWaitStartUs != 0 &&
                 gpuReadyTimeUs >= gpuReadyWaitStartUs &&
@@ -14282,7 +14310,8 @@ int main(int argc, char* argv[])
                          nativePresentTimingDeclared &&
                              metrics.presentTimingIntegrityTelemetryAvailable &&
                              nativePresentStartUs != 0,
-                         nativePresentStartUs) :
+                         nativePresentStartUs,
+                         compositionEnqueueEndUs) :
                      gpuReadyTimeUs <= recordedPreparationEndUs);
             if (metrics.gpuReadyBoundsTelemetryAvailable &&
                     !gpuReadyNativeCompletion) {
@@ -15266,7 +15295,22 @@ int main(int argc, char* argv[])
             auditBufferUpdate();
         }
         {
-            const auto input = simulatedController->intervalStats().inputPercentile;
+            const auto stats = simulatedController->intervalStats();
+            const auto now = stats.update.atUs;
+            if (now && stats.evaluatedUs && now != metrics.lastPacingSampleUs) {
+                if (stats.averageValid && metrics.previousPacingQualified &&
+                        now > metrics.lastPacingSampleUs && now - metrics.lastPacingSampleUs < 1000000) {
+                    const auto elapsed = now - metrics.lastPacingSampleUs;
+                    metrics.qualifiedPacingUs += elapsed;
+                    if (metrics.closingPacingPercent >= scenario.controller.playoutOnTimeTargetPerMillion / 10000.0)
+                        metrics.pacingAtGoalUs += elapsed;
+                }
+                metrics.forecastGrowths += stats.update.action == Vrr13::IntervalBuffer::Action::ForecastGrow;
+                metrics.lastPacingSampleUs = now;
+                metrics.closingPacingPercent = stats.qualityPercent();
+                metrics.previousPacingQualified = stats.averageValid;
+            }
+            const auto input = stats.inputPercentile;
             metrics.simulatedInputPercentile = input;
             if (input.initialized) {
                 metrics.simulatedInputBufferSumUs += double(input.currentUs);

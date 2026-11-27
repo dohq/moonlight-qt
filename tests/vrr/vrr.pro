@@ -107,6 +107,10 @@ phasetrajectory.file = $$PWD/phasetrajectory.pro
 SUBDIRS += phasetrajectory
 inputgoalintegration.file = $$PWD/inputgoalintegration.pro
 SUBDIRS += inputgoalintegration
+# Synthetic buffer development gate and extended historical regression contracts.
+buffersim.file = $$PWD/buffersim.pro
+bufferregressions.file = $$PWD/bufferregressions.pro
+SUBDIRS += buffersim bufferregressions
 
 performancestats.file = $$PWD/performancestats.pro
 SUBDIRS += performancestats

@@ -675,7 +675,7 @@ bool FFmpegVideoDecoder::completeInitialization(const AVCodec* decoder, enum AVP
                                      .arg(m_FrontendRenderer->getCalibrationIdentity())
                                      .arg(decoder != nullptr ? decoder->name : "pyrowave"),
                                  params->vrrLatencyMode, params->vrrTimingOptions,
-                                 params->absorbVrrMicrostutter)) {
+                                 params->ultraLowLatencyVrr)) {
             return false;
         }
     }
@@ -912,6 +912,10 @@ bool FFmpegVideoDecoder::initializeAVCodecContext(const AVCodec* decoder, enum A
 
 bool FFmpegVideoDecoder::finishRenderInitialization(PDECODER_PARAMETERS params)
 {
+    const int latencyMode = params->vrrLatencyMode >= 0 && params->vrrLatencyMode <= 2 ?
+        params->vrrLatencyMode : 1;
+    m_IncomingFrameTiming = IncomingFrameTiming(params->vrrTimingOptions.resolved(latencyMode));
+
     if ((params->videoFormat & VIDEO_FORMAT_MASK_H264) &&
             !(m_BackendRenderer->getDecoderCapabilities() & CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC)) {
 #ifdef HAVE_H264BITSTREAM
@@ -967,14 +971,6 @@ void FFmpegVideoDecoder::addVideoStats(VIDEO_STATS& src, VIDEO_STATS& dst)
     dst.networkDroppedFrames += src.networkDroppedFrames;
     dst.pacerDroppedFrames += src.pacerDroppedFrames;
     dst.decoderSkippedFrames += src.decoderSkippedFrames;
-    // Keep the latest 30-interval snapshot instead of widening its window when
-    // merging the one-second overlay windows or whole-session log statistics.
-    // A newer unavailable snapshot must also replace older valid evidence.
-    if (src.incomingTimingSequence > dst.incomingTimingSequence) {
-        dst.incomingTimingSequence = src.incomingTimingSequence;
-        dst.incomingTimingVarianceTicksSquared = src.incomingTimingVarianceTicksSquared;
-        dst.incomingTimingValid = src.incomingTimingValid;
-    }
     dst.vrrPacingDroppedFrames += src.vrrPacingDroppedFrames;
     dst.vrrEligibleFrames += src.vrrEligibleFrames;
     dst.vrrPrepareLateFrames += src.vrrPrepareLateFrames;
@@ -1205,12 +1201,12 @@ void FFmpegVideoDecoder::syncPacerTelemetry()
     const auto& interval = snapshot.vrrReadiness.interval;
     const auto warning = Session::get()->clientPacingWarning().observe(LiGetMicroseconds(),
         snapshot.vrrActive && Session::get()->clientPacingWarningsEnabled(),
-        interval.initialCalibrationComplete && interval.evaluatedUs != 0,
+        interval.initialCalibrationComplete && interval.clientEvaluatedUs != 0,
         snapshot.vrrBufferCapUs != 0 && snapshot.vrrAppliedBufferUs >= snapshot.vrrBufferCapUs,
         interval.averageValid && interval.serviceOverloaded,
         delta(snapshot.vrrPacingDroppedFrames, m_LastPacerTelemetry.vrrPacingDroppedFrames) != 0 ||
         delta(snapshot.vrrPrepareLateFrames, m_LastPacerTelemetry.vrrPrepareLateFrames) != 0,
-        interval.qualityPercent());
+        interval.clientQualityPercent());
     Session::get()->getOverlayManager().setStatusMessage(Overlay::StatusSource::ClientPacing,
         ClientPacingWarning::message(warning, (m_VideoFormat & VIDEO_FORMAT_MASK_AV1) != 0,
             Session::get()->hevcPacingAlternative(), m_VrrUsesMaximumBuffer));
@@ -1444,24 +1440,20 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
         }
     }
 
-    // Host cadence remains useful in the compact overlay as well as the log.
-    {
-        if (stats.incomingTimingValid) {
-            const double smoothPercent = IncomingFrameTiming::smoothnessPercent(
-                stats.incomingTimingVarianceTicksSquared);
-            ret = snprintf(&output[offset], length - offset,
-                           "Incoming smoothness (host): %.2f%%\n", smoothPercent);
-        }
-        else {
-            ret = snprintf(&output[offset], length - offset,
-                           "Incoming smoothness (host): N/A\n");
-        }
-        if (ret < 0 || ret >= length - offset) {
-            SDL_assert(false);
-            return;
-        }
-        offset += ret;
+    // The decoder owns this rolling history across its one-second stats windows.
+    if (const auto incoming = m_IncomingFrameTiming.score()) {
+        ret = snprintf(&output[offset], length - offset,
+                       "Incoming smoothness: %.2f%%\n", *incoming);
     }
+    else {
+        ret = snprintf(&output[offset], length - offset,
+                       "Incoming smoothness: N/A\n");
+    }
+    if (ret < 0 || ret >= length - offset) {
+        SDL_assert(false);
+        return;
+    }
+    offset += ret;
 
     if (stats.vrrTelemetryActive || stats.vrrEligibleFrames != 0 ||
             stats.vrrPacingDroppedFrames != 0 ||
@@ -1479,8 +1471,10 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
             vrr.toleranceUs = interval.toleranceUs;
             vrr.nowUs = LiGetMicroseconds();
             vrr.input = interval.inputPercentile;
-            vrr.clientTimingValid = stats.vrrReadiness.intervalPolicy && interval.evaluatedUs;
-            vrr.clientTimingPercent = vrr.clientTimingValid ? interval.qualityPercent() : 0;
+            vrr.clientTimingValid = stats.vrrReadiness.intervalPolicy && interval.clientEvaluatedUs;
+            vrr.clientTimingPercent = interval.clientQualityPercent();
+            vrr.pacingTimingValid = stats.vrrReadiness.intervalPolicy && interval.evaluatedUs;
+            vrr.pacingTimingPercent = interval.qualityPercent();
             vrr.present = interval.present;
             ret = snprintf(&output[offset], length - offset, "%s", PerformanceStats::formatVrr(vrr).c_str());
             if (ret < 0 || ret >= length - offset) { SDL_assert(false); return; }
@@ -1503,6 +1497,9 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
                 break;
             case Action::Grow:
                 reason = "Increasing - frames were not ready in time";
+                break;
+            case Action::ForecastGrow:
+                reason = "Increasing - preparing for recurring late frames";
                 break;
             case Action::Capped:
                 reason = "Limited - late frames need more buffer than allowed";
@@ -1602,7 +1599,7 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
 
             if (readiness.intervalPolicy) {
                 const auto& interval = readiness.interval;
-                char score[32], average[32];
+                char score[32], clientScore[32], average[32];
                 char scoreWindow[32];
                 const auto historySeconds = interval.scoreWindowUs / 1000000;
                 if (historySeconds && historySeconds % 60 == 0)
@@ -1615,8 +1612,11 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
                     snprintf(score, sizeof(score), "%.2f%%",
                         interval.qualityPercent());
                 else snprintf(score, sizeof(score), "collecting");
-                if (interval.averageValid)
-                    snprintf(average, sizeof(average), "%.3f ms", interval.averageErrorUs / 1000.0);
+                if (interval.clientEvaluatedUs)
+                    snprintf(clientScore, sizeof(clientScore), "%.2f%%", interval.clientQualityPercent());
+                else snprintf(clientScore, sizeof(clientScore), "collecting");
+                if (interval.clientAverageValid)
+                    snprintf(average, sizeof(average), "%.3f ms", interval.clientAverageErrorUs / 1000.0);
                 else snprintf(average, sizeof(average), "collecting");
                 // Display timing added after submission. The buffer cannot
                 // correct it, so it is reported apart from Smoothness.
@@ -1638,28 +1638,28 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
                 else snprintf(presentTiming, sizeof(presentTiming), "unavailable");
                 if (advancedStats) {
                     ret = snprintf(&output[offset], length - offset,
-                        "Client timing (CPU submissions): %s (target %.2f%%)\n"
-                        "Scored time: %.1fs / %s history (gaps excluded)\n"
-                        "Timing error (1s avg): %s | Allowed: %.2f ms | Drops (30s): %llu\n"
+                        "Pacing score: %s / %.2f%% target\n"
+                        "Client timing (CPU submissions): %s | Scored time: %.1fs / %s history\n"
+                        "Client interval error (1s avg): %s | Allowed: %.2f ms | Drops (30s): %llu\n"
                         "Present timing issues (30s): %s\n",
                         score,
                         stats.vrrOnTimeTargetPerMillion / 10000.0,
-                        interval.evaluatedUs / 1000000.0, scoreWindow, average,
+                        clientScore, interval.clientEvaluatedUs / 1000000.0, scoreWindow, average,
                         interval.toleranceUs / 1000.0,
                         static_cast<unsigned long long>(readiness.dropped),
                         presentTiming);
                 }
                 else {
                     ret = snprintf(&output[offset], length - offset,
-                        "VRR pacing: %s | Client timing (CPU submissions): %s / %.2f%% target%s\n"
-                        "Scored time: %.1fs / %s history (gaps excluded)\n"
+                        "VRR pacing: %s | Pacing score: %s / %.2f%% target%s\n"
+                        "Client timing (CPU submissions): %s | Scored time: %.1fs / %s history\n"
                         "Client interval error (1s): %s | Tolerance: %.2f ms | Dropped (30s): %llu\n"
                         "Present timing issues (30s): %s\n",
                         stats.vrrTelemetryActive ? "Active" : "Inactive",
                         score,
                         stats.vrrOnTimeTargetPerMillion / 10000.0,
                         stats.vrrBufferAtLimit ? " (buffer limit)" : "",
-                        interval.evaluatedUs / 1000000.0, scoreWindow, average,
+                        clientScore, interval.clientEvaluatedUs / 1000000.0, scoreWindow, average,
                         interval.toleranceUs / 1000.0,
                         static_cast<unsigned long long>(readiness.dropped),
                         presentTiming);
@@ -3118,6 +3118,8 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
             visible ? PyroWavePacketLossWarning::Message : "");
     }
 
+    m_IncomingFrameTiming.observe(static_cast<uint32_t>(du->frameNumber), du->rtpTimestamp);
+
     // The stats text changes once per second; the timing graph scrolls at 10 Hz.
     const uint64_t graphNowUs = LiGetMicroseconds();
     if (m_Pacer && graphNowUs - m_LastTimingGraphUs >= 100000 &&
@@ -3153,14 +3155,6 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
         SDL_zero(m_ActiveWndVideoStats);
         m_ActiveWndVideoStats.measurementStartUs = LiGetMicroseconds();
     }
-
-    // Observe before decoding or pacing can shed a frame. The measurement owns
-    // its 30-interval window independently of the overlay's refresh interval.
-    const auto incoming = m_IncomingFrameTiming.observe(
-        static_cast<uint32_t>(du->frameNumber), du->rtpTimestamp);
-    m_ActiveWndVideoStats.incomingTimingSequence = incoming.sequence;
-    m_ActiveWndVideoStats.incomingTimingVarianceTicksSquared = incoming.varianceTicksSquared;
-    m_ActiveWndVideoStats.incomingTimingValid = incoming.valid;
 
     if (du->frameHostProcessingLatency != 0) {
         if (m_ActiveWndVideoStats.minHostProcessingLatency != 0) {

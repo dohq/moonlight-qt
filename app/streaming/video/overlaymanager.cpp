@@ -188,7 +188,8 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
             uint64_t interval;
             if (!timingGraphInterval(points, i, lanes[lane], interval)) { havePrevious = false; continue; }
             const double v = double(interval);
-            const bool flat = std::abs(v - double(nominal)) <= Layout::FlatUs;
+            const bool hitch = lanes[lane] == TimingGraphLane::Submit && points[i].clientTimingHitch;
+            const bool flat = !hitch && std::abs(v - double(nominal)) <= Layout::FlatUs;
             const int x = xAt(i), y = yAt(flat ? double(nominal) : v);
             if (havePrevious) line(previousX, previousY, x, y, colors[lane], stroke);
             else line(x, y, x + 1, y, colors[lane], stroke);
@@ -196,6 +197,10 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
                 const int inward = v > maximum ? S(4) : -S(4);
                 line(x - S(3), y, x, y + inward, clipColor);
                 line(x, y + inward, x + S(3), y, clipColor);
+            }
+            if (hitch) {
+                line(x - S(3), y - S(3), x + S(3), y + S(3), clipColor, stroke);
+                line(x - S(3), y + S(3), x + S(3), y - S(3), clipColor, stroke);
             }
             previousX = x; previousY = y; havePrevious = true;
         }
@@ -209,11 +214,15 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
     const auto& latestPoint = points.back();
     const bool adaptiveInput = latestPoint.inputPercentileEnabled;
     const auto latestInput = bufferGraphSample(latestPoint);
+    const auto hitchThresholdUs = [](const TimingGraphPoint& point) {
+        const auto tolerance = point.inputPercentileEnabled ? point.inputToleranceUs : point.toleranceUs;
+        return double(point.bufferUs) + double(tolerance);
+    };
     const SDL_Color targetColor{245, 230, 90, 255};
     for (size_t i = first; i < points.size(); ++i) {
         const auto s = bufferGraphSample(points[i]);
         if (!s.valid) continue;
-        inputMaximum = std::max(inputMaximum, s.bufferLimitUs);
+        inputMaximum = std::max(inputMaximum, hitchThresholdUs(points[i]));
         if (points[i].inputPercentileEnabled) inputMaximum = std::max(inputMaximum, double(points[i].inputTargetUs));
         const auto include = [&](double v) {
             inputMinimum = std::min(inputMinimum, v);
@@ -277,13 +286,13 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
                 series == 1 ? (adaptive ? sample.producerValid : sample.readyValid) :
                 series == 2 ? (adaptive ? sample.readyValid || sample.outputValid : sample.outputValid && !sample.readyValid) :
                 series == 3 ? adaptive && point.inputTargetValid :
-                series == 5 ? adaptive && point.inputToleranceUs != 0 : true);
+                series == 5 ? hitchThresholdUs(point) > sample.bufferUs : true);
             if (!valid) { havePrevious = false; continue; }
             if (point.breakBefore) havePrevious = false;
             const double v = series == 0 ? sample.networkUs :
                 series == 1 ? (adaptive ? sample.producerUs : sample.decoderReadyUs) :
                 series == 2 ? (sample.readyValid ? sample.decoderReadyUs : sample.decoderOutputUs) :
-                series == 3 ? double(point.inputTargetUs) : series == 5 ? sample.bufferLimitUs : sample.bufferUs;
+                series == 3 ? double(point.inputTargetUs) : series == 5 ? hitchThresholdUs(point) : sample.bufferUs;
             const int x = xAt(i), y = inputY(v);
             if (series != 5 || (i - first) % 2 == 0) {
                 if (havePrevious) line(previousX, previousY, x, y, inputColors[series], series == 5 ? 1 : stroke);
@@ -294,13 +303,15 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
     };
     for (int series = 0; series < 4; ++series) drawInputSeries(series);
     drawInputSeries(5); // Tolerance allowance is distinct from actual buffer delay.
-    // Exact eligible producer crossings in adaptive mode. Preserve raw stage
-    // coverage in legacy mode and in the independently labelled history.
+    // The historical input-percentile graph marks its eligible observations.
+    // In the interval policy, red Xs come from scored client timing above.
     for (size_t i = first; i < points.size(); ++i) {
         const auto& point = points[i];
         const auto sample = bufferGraphSample(point);
-        if (point.inputPercentileEnabled ? !sample.producerMissed() : !sample.readyValid || sample.absorbed()) continue;
-        const int x = xAt(i), y = inputY(point.inputPercentileEnabled ? sample.producerUs : sample.decoderReadyUs);
+        if (!sample.producerValid) continue;
+        const double latenessUs = sample.producerUs;
+        if (latenessUs <= sample.bufferUs || latenessUs < hitchThresholdUs(point)) continue;
+        const int x = xAt(i), y = inputY(latenessUs);
         line(x - S(2), y - S(2), x + S(2), y + S(2), clipColor, stroke);
         line(x - S(2), y + S(2), x + S(2), y - S(2), clipColor, stroke);
     }
@@ -324,10 +335,10 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
         latestPoint.extraDelayUs / 1000.0,
         (latestPoint.bufferUs + latestPoint.extraDelayUs) / 1000.0);
     label(caption, left, height - S(160), labelColor);
+    std::snprintf(caption, sizeof(caption), "Dashed input allowance %.2f ms (buffer + tolerance)",
+                  hitchThresholdUs(latestPoint) / 1000.0);
+    label(caption, left, height - S(140), labelColor);
     if (adaptiveInput) {
-        std::snprintf(caption, sizeof(caption), "Tolerance %.2f ms | Dashed buffer + tolerance %.2f ms",
-            latestPoint.inputToleranceUs / 1000.0, latestInput.bufferLimitUs / 1000.0);
-        label(caption, left, height - S(140), labelColor);
         std::snprintf(caption, sizeof(caption), "Profile goal %.2f%% / %llu s | Pacing carry %.2f ms",
             latestPoint.inputProbabilityPpm / 10000.0,
             static_cast<unsigned long long>(latestPoint.inputWindowUs / 1000000),
@@ -356,12 +367,12 @@ SDL_Surface* composeTimingGraph(TTF_Font* font, SDL_Surface* text, const TimingG
         hitches.observedFrames ? hitches.measuredFrames * 100.0 / hitches.observedFrames : 0.0);
     label(caption, left, height - S(60), labelColor);
     if (adaptiveInput && latestPoint.inputVrrHeadroomUs) {
-        std::snprintf(caption, sizeof(caption), "VRR credit %.2f ms | Red X: beyond buffer + tolerance",
+        std::snprintf(caption, sizeof(caption), "VRR credit %.2f ms | Red X at or above hitch threshold",
             latestPoint.inputVrrHeadroomUs / 1000.0);
         label(caption, left, height - S(40), labelColor);
     }
-    else label(adaptiveInput ? "Red X: frame lateness > buffer + tolerance. Gray: GPU/queue." :
-          "Raw stages include queue/GPU waits. Red X: stage > buffer.", left, height - S(40), labelColor);
+    else label(adaptiveInput ? "Red X at or above hitch threshold. Gray: GPU/queue." :
+          "Red X: a client timing interval stretched beyond tolerance.", left, height - S(40), labelColor);
     label("Extra = smoothing/recovery; total = buffer + extra.", left, height - S(20), labelColor);
     return surface;
 }
@@ -504,7 +515,9 @@ void OverlayManager::updateOverlayText(OverlayType type, const char* text, Timin
         if (type == OverlayDebug && m_TimingGraphEnabled) m_TimingGraph = snapshot;
         SDL_utf8strlcpy(overlay.text, text, sizeof(overlay.text));
         ++overlay.revision;
-        overlay.dirty = overlay.dirty || overlay.enabled;
+        // Every revision change needs a replacement job. A hidden update can
+        // supersede an already-consumed hide before its null surface publishes.
+        overlay.dirty = true;
         overlay.queued = std::chrono::steady_clock::now();
     }
     m_WorkReady.notify_one();

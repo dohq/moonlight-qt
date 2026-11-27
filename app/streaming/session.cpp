@@ -21,6 +21,9 @@
 #ifdef HAVE_FFMPEG
 #include "video/ffmpeg.h"
 #include "video/ffmpeg-renderers/pacer/vrr/receivedeadline.h"
+#ifdef Q_OS_WIN
+#include "video/ffmpeg-renderers/pacer/vrrpacingworker.h"
+#endif
 #endif
 
 #ifdef HAVE_SLVIDEO
@@ -290,7 +293,7 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
                             bool enableVrr, bool preferVrrRenderer, int vrrDisplayRefreshHz,
                             [[maybe_unused]] bool* effectiveVrr, bool smoothVrrFrameTiming,
                             bool gamescopeMailbox, int vrrLatencyMode, bool gamescopeRepaint,
-                            VrrTimingOptions vrrTimingOptions, bool absorbVrrMicrostutter)
+                            VrrTimingOptions vrrTimingOptions, bool ultraLowLatencyVrr)
 {
     DECODER_PARAMETERS params = {};
 
@@ -308,6 +311,7 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
     params.enableVsync = enableVsync;
     params.enableFramePacing = enableFramePacing;
     params.enableVrr = enableVrr;
+    params.ultraLowLatencyVrr = ultraLowLatencyVrr;
     // Playback already sets enableVrr; the probe uses preferVrrRenderer alone so
     // it can match that renderer/color policy without starting VRR presentation.
     params.preferVrrRenderer = preferVrrRenderer || enableVrr;
@@ -316,7 +320,6 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
     params.gamescopeMailbox = gamescopeMailbox;
     params.gamescopeRepaint = gamescopeRepaint;
     params.smoothVrrFrameTiming = smoothVrrFrameTiming;
-    params.absorbVrrMicrostutter = absorbVrrMicrostutter;
     params.vrrDisplayRefreshHz = vrrDisplayRefreshHz;
     params.testOnly = testOnly;
     params.vds = vds;
@@ -623,6 +626,7 @@ bool Session::populateDecoderProperties(SDL_Window* window)
 
 Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *preferences)
     : m_Preferences(preferences ? preferences : StreamingPreferences::get()),
+      m_RequestedVideo(m_Preferences->videoSettingsForApp(preferences ? QString() : computer->uuid, app.id)),
       m_IsFullScreen(m_Preferences->windowMode != StreamingPreferences::WM_WINDOWED || !WMUtils::isRunningDesktopEnvironment()),
       m_Computer(computer),
       m_App(app),
@@ -663,6 +667,21 @@ void Session::snapshotPresentationSettings(SDL_Window* window)
     int strictRefreshRate = 0;
     const bool hasStrictRefreshRate = StreamUtils::tryGetDisplayRefreshRate(window, strictRefreshRate);
     m_PresentationSettings.refreshRate = hasStrictRefreshRate ? strictRefreshRate : 0;
+    m_PresentationSettings.ultraLowLatencyVrr = false;
+    if (requestedVrr && m_Preferences->enableVsync && m_Preferences->ultraLowLatencyVrr &&
+            hasStrictRefreshRate) {
+        m_PresentationSettings.ultraLowLatencyVrr =
+            StreamUtils::supportsUltraLowLatencyVrr(window, strictRefreshRate, m_RequestedVideo.hdr);
+        const int limit = VrrRatePolicy::ultraLowLatencyMaxFps(
+            strictRefreshRate, m_PresentationSettings.ultraLowLatencyVrr);
+        if (limit > 0) {
+            m_StreamConfig.fps = std::min(m_StreamConfig.fps, limit);
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Ultra Low Latency VRR: %s, requested %d FPS, cap %d FPS, streaming at %d FPS",
+                        m_PresentationSettings.ultraLowLatencyVrr ? "native presenter qualified" : "five-sixths fallback",
+                        m_RequestedVideo.fps, limit, m_StreamConfig.fps);
+        }
+    }
 
     // Retain the legacy V-sync behavior when display information is incomplete,
     // but do not use its 60 Hz fallback to qualify VRR.
@@ -686,7 +705,6 @@ void Session::snapshotPresentationSettings(SDL_Window* window)
     m_PresentationSettings.gamescopeRepaint = false; // Retired repaint experiment.
     m_PresentationSettings.gamescopeMailbox = false; // Retired Mailbox experiment.
     m_PresentationSettings.smoothVrrFrameTiming = m_Preferences->smoothVrrFrameTiming;
-    m_PresentationSettings.absorbVrrMicrostutter = m_Preferences->absorbVrrMicrostutter;
 
     if (requestedVrr) {
         bool hasAdaptiveDisplay = true;
@@ -764,13 +782,13 @@ bool Session::initialize(QQuickWindow* qtWindow)
             // Check if this display has a notch (safeArea != desktopMode)
             if (desktopMode.h != safeArea.h || desktopMode.w != safeArea.w) {
                 // Check if we're trying to stream at the full native resolution (including notch)
-                if (m_Preferences->width == desktopMode.w && m_Preferences->height == desktopMode.h) {
+                if (m_RequestedVideo.resolution.width() == desktopMode.w && m_RequestedVideo.resolution.height() == desktopMode.h) {
                     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                 "Overriding default fullscreen mode for native fullscreen resolution");
                     shouldUseFullScreenSpaces = false;
                     break;
                 }
-                else if (m_Preferences->width == safeArea.w && m_Preferences->height == safeArea.h) {
+                else if (m_RequestedVideo.resolution.width() == safeArea.w && m_RequestedVideo.resolution.height() == safeArea.h) {
                     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                 "Overriding default fullscreen mode for native safe area resolution");
                     shouldUseFullScreenSpaces = true;
@@ -815,8 +833,8 @@ bool Session::initialize(QQuickWindow* qtWindow)
     SDL_StopTextInput();
 
     LiInitializeStreamConfiguration(&m_StreamConfig);
-    m_StreamConfig.width = m_Preferences->width;
-    m_StreamConfig.height = m_Preferences->height;
+    m_StreamConfig.width = m_RequestedVideo.resolution.width();
+    m_StreamConfig.height = m_RequestedVideo.resolution.height();
 
     int x, y, width, height;
     getWindowDimensions(x, y, width, height);
@@ -843,9 +861,9 @@ bool Session::initialize(QQuickWindow* qtWindow)
     LiInitializeVideoCallbacks(&m_VideoCallbacks);
     m_VideoCallbacks.setup = drSetup;
 
-    m_StreamConfig.fps = m_Preferences->fps;
+    m_StreamConfig.fps = m_RequestedVideo.fps;
     snapshotPresentationSettings(testWindow);
-    m_StreamConfig.bitrate = m_Preferences->bitrateKbps;
+    m_StreamConfig.bitrate = m_RequestedVideo.bitrateKbps;
 
 #ifndef STEAM_LINK
     // Opt-in to all encryption features if we detect that the platform
@@ -923,12 +941,12 @@ bool Session::initialize(QQuickWindow* qtWindow)
         auto hevcDA = getDecoderAvailability(testWindow,
                                              m_Preferences->videoDecoderSelection,
                                              m_Preferences->enableYUV444 ?
-                                                 (m_Preferences->enableHdr ? VIDEO_FORMAT_H265_REXT10_444 : VIDEO_FORMAT_H265_REXT8_444) :
-                                                 (m_Preferences->enableHdr ? VIDEO_FORMAT_H265_MAIN10 : VIDEO_FORMAT_H265),
+                                                 (m_RequestedVideo.hdr ? VIDEO_FORMAT_H265_REXT10_444 : VIDEO_FORMAT_H265_REXT8_444) :
+                                                 (m_RequestedVideo.hdr ? VIDEO_FORMAT_H265_MAIN10 : VIDEO_FORMAT_H265),
                                              m_StreamConfig.width,
                                              m_StreamConfig.height,
                                              m_StreamConfig.fps);
-        if (hevcDA == DecoderAvailability::None && m_Preferences->enableHdr) {
+        if (hevcDA == DecoderAvailability::None && m_RequestedVideo.hdr) {
             // Remove all 10-bit HEVC profiles
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_H265 & VIDEO_FORMAT_MASK_10BIT);
 
@@ -959,7 +977,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
             // Deprioritize HEVC unless the user forced software decoding and enabled HDR.
             // We need HEVC in that case because we cannot support 10-bit content with H.264,
             // which would ordinarily be prioritized for software decoding performance.
-            if (m_Preferences->videoDecoderSelection != StreamingPreferences::VDS_FORCE_SOFTWARE || !m_Preferences->enableHdr) {
+            if (m_Preferences->videoDecoderSelection != StreamingPreferences::VDS_FORCE_SOFTWARE || !m_RequestedVideo.hdr) {
                 m_SupportedVideoFormats.deprioritizeByMask(VIDEO_FORMAT_MASK_H265);
             }
         }
@@ -986,12 +1004,12 @@ bool Session::initialize(QQuickWindow* qtWindow)
         // because dav1d is higher performance than FFmpeg's HEVC software decoder.
         if (hevcDA == DecoderAvailability::Hardware
 #if !defined(Q_OS_WIN32) && (!(defined(Q_OS_UNIX) && !defined(Q_OS_DARWIN)) || defined(Q_PROCESSOR_X86))
-            || !m_Preferences->enableHdr
+            || !m_RequestedVideo.hdr
 #endif
             ) {
             m_SupportedVideoFormats.deprioritizeByMask(VIDEO_FORMAT_MASK_AV1);
         }
-        else if (!m_Preferences->enableHdr &&
+        else if (!m_RequestedVideo.hdr &&
                    getDecoderAvailability(testWindow,
                                           m_Preferences->videoDecoderSelection,
                                           m_Preferences->enableYUV444 ? VIDEO_FORMAT_AV1_HIGH8_444 : VIDEO_FORMAT_AV1_MAIN8,
@@ -1033,9 +1051,10 @@ bool Session::initialize(QQuickWindow* qtWindow)
         break;
     case StreamingPreferences::VCC_FORCE_PYROWAVE:
         // PyroWave is only ever used on request, since it needs a wired link with
-        // hundreds of Mbps to spare. H.264 remains the fallback for other hosts.
-        // The 4:4:4 and 10-bit profiles are masked below like the other codecs'.
-        m_SupportedVideoFormats.removeByMask(~VIDEO_FORMAT_MASK_H264);
+        // hundreds of Mbps to spare. Retain a conventional HDR path when
+        // available, plus H.264 for SDR. Apply the user's HDR and chroma below.
+        m_SupportedVideoFormats.removeByMask(~(VIDEO_FORMAT_MASK_H264 |
+            ((VIDEO_FORMAT_MASK_H265 | VIDEO_FORMAT_MASK_AV1) & VIDEO_FORMAT_MASK_10BIT)));
         m_SupportedVideoFormats.prepend(VIDEO_FORMAT_PYROWAVE);
         m_SupportedVideoFormats.prepend(VIDEO_FORMAT_PYROWAVE_444);
         m_SupportedVideoFormats.prepend(VIDEO_FORMAT_PYROWAVE_HDR10);
@@ -1063,7 +1082,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     }
 
     // Mask off 10-bit codecs if HDR is not enabled
-    if (!m_Preferences->enableHdr) {
+    if (!m_RequestedVideo.hdr) {
         m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_10BIT);
     }
     else {
@@ -1129,8 +1148,8 @@ bool Session::initialize(QQuickWindow* qtWindow)
         m_Computer->maxLumaPixelsHEVC != 0 &&
         getDecoderAvailability(testWindow, m_Preferences->videoDecoderSelection,
             m_Preferences->enableYUV444 ?
-                (m_Preferences->enableHdr ? VIDEO_FORMAT_H265_REXT10_444 : VIDEO_FORMAT_H265_REXT8_444) :
-                (m_Preferences->enableHdr ? VIDEO_FORMAT_H265_MAIN10 : VIDEO_FORMAT_H265),
+                (m_RequestedVideo.hdr ? VIDEO_FORMAT_H265_REXT10_444 : VIDEO_FORMAT_H265_REXT8_444) :
+                (m_RequestedVideo.hdr ? VIDEO_FORMAT_H265_MAIN10 : VIDEO_FORMAT_H265),
             m_StreamConfig.width, m_StreamConfig.height, m_StreamConfig.fps) == DecoderAvailability::Hardware;
 
     // Check for validation errors/warnings and emit
@@ -1182,7 +1201,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
 
     if (m_SupportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) {
         if (!(m_Computer->serverCodecModeSupport & SCM_PYROWAVE)) {
-            emitLaunchWarning(tr("Your host PC doesn't support PyroWave. Using H.264 instead."));
+            emitLaunchWarning(tr("Your host PC doesn't support PyroWave. Using a standard video codec instead."));
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_PYROWAVE);
         }
         else if (getDecoderAvailability(testWindow,
@@ -1191,7 +1210,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
                                         m_StreamConfig.width,
                                         m_StreamConfig.height,
                                         m_StreamConfig.fps) == DecoderAvailability::None) {
-            emitLaunchWarning(tr("This PC's GPU driver can't decode PyroWave. Using H.264 instead."));
+            emitLaunchWarning(tr("This PC's GPU driver can't decode PyroWave. Using a standard video codec instead."));
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_PYROWAVE);
         }
         else {
@@ -1225,7 +1244,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_AV1);
         }
         else {
-            if (!m_Preferences->enableHdr && // HDR is checked below
+            if (!m_RequestedVideo.hdr && // HDR is checked below
                  m_Preferences->videoDecoderSelection == StreamingPreferences::VDS_AUTO && // Force hardware decoding checked below
                  m_Preferences->videoCodecConfig != StreamingPreferences::VCC_AUTO && // Auto VCC is already checked in initialize()
                  getDecoderAvailability(testWindow,
@@ -1255,7 +1274,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_H265);
         }
         else {
-            if (!m_Preferences->enableHdr && // HDR is checked below
+            if (!m_RequestedVideo.hdr && // HDR is checked below
                  m_Preferences->videoDecoderSelection == StreamingPreferences::VDS_AUTO && // Force hardware decoding checked below
                  m_Preferences->videoCodecConfig != StreamingPreferences::VCC_AUTO && // Auto VCC is already checked in initialize()
                  getDecoderAvailability(testWindow,
@@ -1301,7 +1320,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
         }
     }
 
-    if (m_Preferences->enableHdr) {
+    if (m_RequestedVideo.hdr) {
         if (m_Preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_H264) {
             emitLaunchWarning(tr("HDR is not supported using the H.264 codec."));
             m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_10BIT);
@@ -1936,6 +1955,7 @@ bool Session::startConnectionAsync()
     // that value and not second guess them.
     if (m_Preferences->enableYUV444 &&
         !(m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_YUV444) &&
+        !m_RequestedVideo.bitrateOverridden &&
         m_StreamConfig.bitrate == StreamingPreferences::getDefaultBitrate(m_StreamConfig.width,
                                                                           m_StreamConfig.height,
                                                                           m_StreamConfig.fps,
@@ -1946,15 +1966,16 @@ bool Session::startConnectionAsync()
                                                                          false);
     }
 
-    // Likewise, a PyroWave default bitrate is far too high for the H.264
-    // fallback used when the host or this PC can't do PyroWave.
+    // Use the conventional default bitrate when capability checks have
+    // already ruled out PyroWave before opening the connection.
     if (m_Preferences->videoCodecConfig == StreamingPreferences::VCC_FORCE_PYROWAVE &&
         !(m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) &&
+        !m_RequestedVideo.bitrateOverridden &&
         m_StreamConfig.bitrate == StreamingPreferences::getDefaultPyroWaveBitrate(m_StreamConfig.width,
                                                                                   m_StreamConfig.height,
                                                                                   m_StreamConfig.fps,
                                                                                   m_Preferences->enableYUV444,
-                                                                                  m_Preferences->enableHdr)) {
+                                                                                  m_RequestedVideo.hdr)) {
         m_StreamConfig.bitrate = StreamingPreferences::getDefaultBitrate(m_StreamConfig.width,
                                                                          m_StreamConfig.height,
                                                                          m_StreamConfig.fps,
@@ -1966,6 +1987,10 @@ bool Session::startConnectionAsync()
     // Nothing is published unless the VRR pacer runs timestamp playout.
 #ifdef HAVE_FFMPEG
     VrrReceiveDeadline::clear();
+#ifdef Q_OS_WIN
+    LiSetVideoFrameStartCallback(qgetenv("MOONLIGHT_VRR_COMPOSITION_GAP_REFRESH") == "1" ?
+                                    VrrPacingWorker::notifyFrameStart : nullptr);
+#endif
     LiSetVideoReassemblyDeadlineCallback([](uint32_t rtpTimestamp) {
         return VrrReceiveDeadline::deadlineUs(rtpTimestamp, LiGetMicroseconds());
     });
@@ -1990,7 +2015,7 @@ bool Session::startConnectionAsync()
                                                    &m_VideoCallbacks,
                                                    &m_AudioCallbacks,
                                                    NULL, 0, NULL, 0,
-#if defined(Q_OS_WIN) && SDL_VERSION_ATLEAST(2, 24, 0)
+#if (defined(Q_OS_WIN) || defined(Q_OS_LINUX)) && SDL_VERSION_ATLEAST(2, 24, 0)
                                                    DualSenseHaptics::receiveSpeaker,
 #else
                                                    nullptr,
@@ -2066,8 +2091,7 @@ void Session::start()
             {"vrr_target_hundredths", m_PresentationSettings.vrrTimingOptions.targetHundredths},
             {"vrr_history_seconds", m_PresentationSettings.vrrTimingOptions.historySeconds},
             {"vrr_tolerance_us", m_PresentationSettings.vrrTimingOptions.toleranceUs},
-            {"reduce_judder", m_PresentationSettings.smoothVrrFrameTiming},
-            {"absorb_microstutter", m_PresentationSettings.absorbVrrMicrostutter}
+            {"reduce_judder", m_PresentationSettings.smoothVrrFrameTiming}
         };
         QString error;
         m_DiagnosticCapture = DiagnosticCapture::begin(DiagnosticCapture::rootDirectory(), metadata, error);
@@ -2643,7 +2667,7 @@ void Session::exec()
                                m_PresentationSettings.vrrLatencyMode,
                                m_PresentationSettings.gamescopeRepaint,
                                m_PresentationSettings.vrrTimingOptions,
-                               m_PresentationSettings.absorbVrrMicrostutter)) {
+                               m_PresentationSettings.enableVrr && m_PresentationSettings.ultraLowLatencyVrr)) {
                 SDL_UnlockMutex(m_DecoderLock);
                 SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                              "Failed to recreate decoder after reset");

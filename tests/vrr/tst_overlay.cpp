@@ -88,6 +88,7 @@ public:
             }
         }
         SDL_FreeSurface(surface);
+        if (type == OverlayStatusUpdate) ++statusCalls;
         ++calls;
         if (type == OverlayDebug && enabled && block) {
             entered = true;
@@ -98,7 +99,10 @@ public:
     }
     void awaitText(const std::string& text) {
         std::unique_lock<std::mutex> guard(lock);
-        assert(ready.wait_for(guard, 3s, [&] { return last == text; }));
+        if (!ready.wait_for(guard, 3s, [&] { return last == text; })) {
+            std::cerr << "awaitText expected=[" << text << "] actual=[" << last << "]\n";
+            assert(false);
+        }
     }
     void awaitSize(int expectedWidth) {
         std::unique_lock<std::mutex> guard(lock);
@@ -109,13 +113,61 @@ public:
     std::mutex lock;
     std::condition_variable ready;
     bool block = false, entered = false, bottomTransparent = false;
-    unsigned calls = 0, statsInk = 0, statsShadow = 0;
+    unsigned calls = 0, statusCalls = 0, statsInk = 0, statsShadow = 0;
     std::string last;
     int height = 0, width = 0;
     std::array<unsigned, 10> colors{};
     std::array<std::array<unsigned, 10>, TimingGraphLayout::Lanes + 1> rowColors{};
     std::array<int, TimingGraphLayout::Lanes + 1> minInkY{}, maxInkY{};
 };
+
+namespace Overlay {
+// Hold dispatch while the worker consumes the hide request. This establishes
+// the exact interleaving without depending on scheduler timing or raster cost.
+struct OverlayManagerTestAccess {
+    static void updateHiddenAfterHideConsumed(OverlayManager& manager) {
+        std::unique_lock<std::mutex> dispatch(manager.m_RendererLock);
+        manager.setOverlayState(OverlayDebug, false);
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> state(manager.m_StateLock);
+                if (!manager.m_Overlays[OverlayDebug].dirty) break;
+            }
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+        manager.updateOverlayText(OverlayDebug, "hidden after consumed hide");
+    }
+};
+}
+
+static void testHiddenUpdatePreservesConsumedHide()
+{
+    OverlayManager manager;
+    Presenter presenter(manager);
+    // Queue the initial state before attachment so only one debug callback can
+    // be in flight when the fixture takes the renderer lock below.
+    manager.updateOverlayText(OverlayDebug, "visible before hide");
+    manager.setOverlayState(OverlayDebug, true);
+    manager.setOverlayRenderer(&presenter);
+    presenter.awaitText("visible before hide");
+    {
+        // Attachment queues both overlay types. Drain initial status dispatch
+        // before gating the worker so it cannot block ahead of the debug hide.
+        std::unique_lock<std::mutex> guard(presenter.lock);
+        assert(presenter.ready.wait_for(guard, 3s, [&] { return presenter.statusCalls > 0; }));
+        assert(presenter.height > 0 && presenter.width > 0);
+    }
+    OverlayManagerTestAccess::updateHiddenAfterHideConsumed(manager);
+    presenter.awaitText("hidden after consumed hide");
+    {
+        std::lock_guard<std::mutex> guard(presenter.lock);
+        assert(presenter.height == 0 && presenter.width == 0);
+    }
+    assert(!manager.isOverlayEnabled(OverlayDebug));
+    manager.setOverlayRenderer(nullptr);
+}
 
 static TimingGraphSnapshot testTimingGraph()
 {
@@ -197,12 +249,16 @@ static void testBufferCoverage()
     assert(sample.valid && sample.networkValid && sample.outputValid && sample.readyValid);
     assert(sample.networkUs == -1000 && sample.decoderOutputUs == 500);
     assert(sample.decoderReadyUs == 2500 && sample.absorbed());
+    p.decoderReadyUpperBound = true;
+    assert(bufferGraphSample(p).absorbed());
+    ++p.decoderReadyUs;
+    assert(!bufferGraphSample(p).readyValid);
+    p.decoderReadyUpperBound = false;
     // No tolerance/flattening at the coverage boundary. A late-clamped final
     // target or an unapplied buffer request must not hide a missed deadline.
-    ++p.decoderReadyUs;
     p.targetUs = 2000000;
     p.requestedBufferUs = 9000;
-    assert(!bufferGraphSample(p).absorbed());
+    assert(bufferGraphSample(p).readyValid && !bufferGraphSample(p).absorbed());
     p.cadenceRetimingUs = -500;
     assert(bufferGraphSample(p).decoderReadyUs == 3501);
     p.decoderReadyUs = 0;
@@ -702,6 +758,7 @@ int main(int argc, char** argv)
     QCoreApplication app(argc, argv);
     assert(argc == 2 && QDir::setCurrent(argv[1])); // Directory containing ModeSeven.ttf.
     assert(SDL_Init(SDL_INIT_TIMER) == 0);
+    testHiddenUpdatePreservesConsumedHide();
     const auto graph = testTimingGraph();
     {
         OverlayManager manager;
@@ -795,7 +852,7 @@ int main(int argc, char** argv)
             assert(replacement.rowColors[2][3] > 0); // So are display spikes.
             const auto& incoming = replacement.rowColors[TimingGraphLayout::BufferLane];
             for (int ink = 4; ink < 8; ++ink) assert(incoming[ink] > 10);
-            assert(incoming[3] > 0); // Exact decoder/buffer crossings have red X markers.
+            assert(incoming[3] == 0); // Stage readiness alone is not a timing hitch.
             for (int ink = 0; ink < 3; ++ink) assert(incoming[ink] == 0);
         }
         const auto adaptiveGraph=[](int64_t producer,bool eligible,bool gpuKnown) {
@@ -814,6 +871,26 @@ int main(int argc, char** argv)
             }
             return snapshot;
         };
+        for (const bool scoredHitch : {false, true}) {
+            auto snapshot = adaptiveGraph(0, false, true);
+            for (auto& point : snapshot.points) {
+                point.inputPercentileEnabled = false;
+                point.toleranceUs = 500;
+                point.decoderOutputUs = point.sourceTimeUs + 1000;
+                point.decoderReadyUpperBound = true;
+                point.submissionIntervalUs += scoredHitch ? 501 : 0;
+                point.clientTimingHitch = scoredHitch;
+                assert(!bufferGraphSample(point).readyValid);
+            }
+            const auto name = scoredHitch ? "VRR18 scored hitch" : "VRR18 late fence check";
+            manager.updateOverlayText(OverlayDebug, name, std::move(snapshot));
+            replacement.awaitText(name);
+            std::lock_guard<std::mutex> guard(replacement.lock);
+            assert(replacement.rowColors[TimingGraphLayout::BufferLane][3] == 0);
+            // 501 us fits inside the graph's visual deadband. The score
+            // still marks the stretched interval over its own 500 us limit.
+            assert((replacement.rowColors[1][3] > 0) == scoredHitch);
+        }
         for(const auto scenario : {0,1,2,3}) {
             const bool eligible=scenario!=3;
             const auto name=std::string("Adaptive causal coverage ")+std::to_string(scenario);
@@ -821,11 +898,12 @@ int main(int argc, char** argv)
             replacement.awaitText(name.c_str());
             std::lock_guard<std::mutex> guard(replacement.lock);
             const auto& incoming=replacement.rowColors[TimingGraphLayout::BufferLane];
-            assert((incoming[3]>0)==(scenario==2)); // Raw late stage alone never paints a causal red X.
+            const bool marked = scenario == 1 || scenario == 2;
+            assert((incoming[3]>0)==marked); // Raw late stage alone never paints a causal red X.
             assert(incoming[6]>100); // Raw stage remains visible independently of causal coverage.
             assert(incoming[7]>100); // Applied buffer stays readable even beneath dense exact-crossing markers.
-            assert((incoming[5]>100)==(eligible && scenario!=2)); // Dense red X marks cover the producer line only when every frame misses.
-            assert((incoming[8]>100)==(scenario!=2)); // B+T allowance band is independent of actual B.
+            assert((incoming[5]>100)==(eligible && !marked)); // Dense red X marks cover the producer line only when every frame misses.
+            assert((incoming[8]>100)==!marked); // B+T allowance band is independent of actual B.
             assert(incoming[9]>100); // Learned quantile remains distinct from both B and B+T.
         }
         int normalWidth, normalHeight;
@@ -864,7 +942,7 @@ int main(int argc, char** argv)
             manager.updateOverlayText(OverlayDebug, name.c_str(), credited);
             replacement.awaitText(name);
             std::lock_guard<std::mutex> guard(replacement.lock);
-            assert((replacement.rowColors[TimingGraphLayout::BufferLane][3] > 0) == (excess > 500));
+            assert((replacement.rowColors[TimingGraphLayout::BufferLane][3] > 0) == (excess >= 500));
         }
         const auto previewFolder = qEnvironmentVariable("MOONLIGHT_READABILITY_PREVIEW_DIR");
         for (const bool fourK : {false, true}) {
@@ -882,7 +960,7 @@ int main(int argc, char** argv)
                     "Average network latency: 2 ms (variance: 1 ms)\n"
                     "Average decoding time: 3.85 ms (waiting for the decoder 0.02 ms)\n"
                     + PerformanceStats::formatClientTiming(11503, 8010, 1285, 1) +
-                    "Incoming smoothness (host): 99.50%\n";
+                    "Incoming smoothness: 94.00%\n";
                 PerformanceStats::Snapshot summary;
                 summary.vrr = summary.adaptive = true; summary.bufferUs = 5700;
                 summary.smoothingUs = 1250;

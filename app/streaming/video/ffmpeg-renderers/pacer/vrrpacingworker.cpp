@@ -1,6 +1,7 @@
 #include "vrr/profile.h"
 #include "vrr/profilecodec.h"
 #include "vrrpacingworker.h"
+#include "../compositionpresentpolicy.h"
 #include "../../videothreadpriority.h"
 #include "../../timinggraph.h"
 
@@ -17,10 +18,14 @@ extern "C" {
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <utility>
 
 namespace {
+
+std::mutex gapWorkerMutex;
+VrrPacingWorker* gapWorker = nullptr;
 
 VrrSessionConfig prepareProductionConfig(VrrSessionConfig config)
 {
@@ -31,12 +36,11 @@ VrrSessionConfig prepareProductionConfig(VrrSessionConfig config)
         if (qEnvironmentVariableIsSet(name))
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Retired VRR switch %s is ignored", name);
     }
-    const auto target = config.experimentalInputPercentilePpm;
+    const auto options = config.timingOptions.resolved(config.latencyMode);
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-        "Adaptive buffer: client-timing goal %.2f%% (network and decode jitter, plus render work after a blocked D3D11 decode); least buffer meeting it over the last %llu s, aiming at 70%% of the allowed loss above what the buffer cap cannot absorb; rise 4 ms/s, fall 1 ms/s; history %llu s",
-        target / 10000.0,
-        static_cast<unsigned long long>(target >= 999000 ? 120 : target >= 995000 ? 60 : 20),
-        static_cast<unsigned long long>(config.timingOptions.resolved(config.latencyMode).historySeconds));
+        "Adaptive buffer: VRR18 interval feedback, %.2f%% timing target, %.2f ms tolerance, %d s history, %.2f source-frame allowance",
+        options.targetHundredths / 100.0, options.toleranceUs / 1000.0,
+        options.historySeconds, options.bufferPerMille / 1000.0);
     return config;
 }
 
@@ -147,6 +151,10 @@ VrrPacingWorker::VrrPacingWorker(IVrrFramePresenter* presenter,
 VrrPacingWorker::~VrrPacingWorker()
 {
     {
+        std::lock_guard<std::mutex> lock(gapWorkerMutex);
+        if (gapWorker == this) gapWorker = nullptr;
+    }
+    {
         QMutexLocker lock(&m_FrameQueueLock);
         m_Stopping.store(true);
         m_FrameQueueNotEmpty.wakeAll();
@@ -175,14 +183,9 @@ VrrPacingWorker::~VrrPacingWorker()
         Vrr13::saveProfile(QString::fromStdString(m_Config.calibrationPath),
                           QString::fromStdString(m_Config.calibrationKey),
                           m_TimingController->playoutHistory());
-        // A median over the settled part of the session, not the final value,
-        // which may still carry a transient.
-        if (m_SettledDelaySamples.size() >= kMinimumSettledDelaySamples) {
-            auto samples = m_SettledDelaySamples;
-            std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
-            Vrr13::saveStartDelay(startDelayPath(),
-                                  QString::fromStdString(m_Config.calibrationKey),
-                                  samples[samples.size() / 2]);
+        if (const auto seed = m_TimingController->startDelayForCache(m_SettledDelaySamples)) {
+            if (!Vrr13::saveStartDelay(startDelayPath(), QString::fromStdString(m_Config.calibrationKey), *seed))
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "VRR startup reserve could not be saved");
         }
     }
 }
@@ -200,9 +203,10 @@ bool VrrPacingWorker::start()
                               QString::fromStdString(m_Config.calibrationKey), prior)) {
             m_CalibrationLoaded = m_TimingController->loadPlayoutHistory(prior.profile());
         }
-        m_StartDelaySeedUs = Vrr13::loadStartDelay(startDelayPath(),
-            QString::fromStdString(m_Config.calibrationKey));
-        m_TimingController->seedPlayoutDelayStart(m_StartDelaySeedUs);
+        if (const auto seed = Vrr13::loadStartDelay(startDelayPath(), QString::fromStdString(m_Config.calibrationKey))) {
+            m_StartDelaySeedUs = *seed;
+            m_TimingController->seedPlayoutDelayStart(*seed);
+        }
     }
     m_InitialPlayoutProfile = encodeVrrPlayoutProfile(m_TimingController->playoutHistory());
     m_TraceParameters = m_TimingController->parameters();
@@ -229,11 +233,29 @@ bool VrrPacingWorker::start()
     }
 
     m_WorkerStarted = true;
+    if (m_Presenter->supportsGapRefresh()) {
+        std::lock_guard<std::mutex> lock(gapWorkerMutex);
+        gapWorker = this;
+    }
     if (m_Telemetry != nullptr) {
         m_Telemetry->beginVrrSession();
     }
 
     return true;
+}
+
+void VrrPacingWorker::notifyFrameStart(uint32_t frame, uint32_t rtp)
+{
+    // Do not hold packet delivery behind either rendering or queue admission.
+    std::unique_lock<std::mutex> registration(gapWorkerMutex, std::try_to_lock);
+    if (!registration || !gapWorker) return;
+    auto& worker = *gapWorker;
+    std::unique_lock<QMutex> lock(worker.m_FrameQueueLock, std::try_to_lock);
+    if (!lock) return;
+    worker.m_GapNextSlotUs = CompositionGapRefresh::nextSlot(worker.m_GapAnchorFrame,
+        worker.m_GapAnchorRtp, worker.m_GapAnchorTargetUs, frame, rtp,
+        worker.m_Config.displayRefreshHz > 0 ? 1000000u / worker.m_Config.displayRefreshHz : 0);
+    if (worker.m_GapNextSlotUs) worker.m_FrameQueueNotEmpty.wakeOne();
 }
 
 void VrrPacingWorker::submit(PacedFrame&& frame)
@@ -409,6 +431,9 @@ int VrrPacingWorker::run()
             noteDrop();
             continue;
         }
+        if (!preparedAhead && !queuedFrame.reservedReadinessValid) {
+            m_Presenter->prepareBeforeDecodeReady(frame.frame());
+        }
         auto decodeReadiness = preparedAhead ? VrrDecodeReadiness{} :
             queuedFrame.reservedReadinessValid ? queuedFrame.reservedReadiness :
                 m_Presenter->observeDecodeReadiness(frame.frame(), frame.decodeBoundary());
@@ -421,6 +446,11 @@ int VrrPacingWorker::run()
         }
         if (preparedAhead) {
             frame.noteGpuReadyUs(queuedFrame.preparation->timing.decodeReadyUs);
+        }
+        if (decodeReadiness.completedUs) {
+            // The backend timestamped the completion when it happened, so it
+            // does not depend on how long this frame waited for the worker.
+            frame.noteDecodeCompletedUs(decodeReadiness.completedUs);
         }
         if (decodeReadiness.completionObserved) {
             // This is an upper bound on completion, sampled after the native
@@ -460,7 +490,7 @@ int VrrPacingWorker::run()
         // slow release; that feedback uses corrected causal input evidence.
         Overlay::TimingGraphPoint bufferPoint;
         bufferPoint.inputPercentileEnabled = m_TimingController->parameters().playoutInputPercentileEnabled != 0;
-        bufferPoint.inputToleranceUs = m_TimingController->parameters().playoutInputPercentileToleranceUs;
+        bufferPoint.inputToleranceUs = m_TimingController->parameters().playoutIntervalToleranceUs;
         bufferPoint.sourceTimeUs = decision.sourceTimeUs;
         bufferPoint.bufferUs = decision.playoutDelayUs;
         bufferPoint.cadenceRetimingUs = decision.cadenceSmoothingUs + decision.readinessBudgetUs;
@@ -468,9 +498,12 @@ int VrrPacingWorker::run()
             !decision.phaseDiscontinuity && !externalRebaseApplied;
         bufferPoint.networkReadyUs = frame.reassembledUs();
         bufferPoint.decoderOutputUs = frame.decoderOutputUs();
-        bufferPoint.decoderReadyUs = preparedAhead ? telemetry.preparationStage.decodeReadyUs :
+        bufferPoint.decoderReadyUs = frame.decodeCompletionExact() ? frame.decodeCompleteUs() :
+            preparedAhead ? telemetry.preparationStage.decodeReadyUs :
             (decodeReadiness.completionObserved || frame.decoderOutputComplete() ?
                 frame.decodeCompleteUs() : 0);
+        bufferPoint.decoderReadyUpperBound = !frame.decodeCompletionExact() &&
+            (preparedAhead || decodeReadiness.completionObserved);
         const auto bufferSample = Overlay::bufferGraphSample(bufferPoint);
         telemetry.inputNetworkBufferMiss = bufferSample.networkValid &&
             bufferSample.networkUs > bufferSample.bufferLimitUs;
@@ -911,6 +944,17 @@ int VrrPacingWorker::run()
             m_Presenter->presentAdaptive(presentRequest);
         telemetry.presentEndUs = LiGetMicroseconds();
         // Our Present is queued ahead of any decode submitted from now on.
+        if (m_Presenter->supportsGapRefresh()) {
+            QMutexLocker lock(&m_FrameQueueLock);
+            m_GapNextSlotUs = 0;
+            m_GapAnchorTargetUs = feedback.presented && !feedback.cancelled &&
+                feedback.submissionIdValid && decision.cadenceEligible && decision.usedRtpTimestamp &&
+                !decision.phaseDiscontinuity && decision.sourcePeriodUs <= m_TimingController->displayPeriodUs() * 6 / 5 ?
+                decision.targetUs : 0;
+            m_GapAnchorFrame = static_cast<uint32_t>(decision.frameNumber);
+            m_GapAnchorRtp = frame.rtpTimestamp();
+            m_GapAnchorPresentId = feedback.submissionId;
+        }
         VrrReceiveDeadline::clearPresentWindow();
         m_PresentCallCost.observe(telemetry.presentStartUs, telemetry.presentEndUs);
         telemetry.presentDurationUs =
@@ -968,30 +1012,33 @@ int VrrPacingWorker::run()
                 input.lastInputObservationUs == telemetry.submissionBoundaryUs && input.lastInputEligible;
             sample.graph.producerRequiredUs = input.lastInputRequiredUs;
             sample.graph.inputVrrHeadroomUs = input.vrrHeadroomUs;
-            sample.graph.inputTargetUs = input.targetUs;
-            sample.graph.inputTargetValid = input.evidenceValid;
-            sample.graph.inputTargetCapped = input.clipped;
-            sample.graph.inputProbabilityPpm = input.probabilityPpm;
-            sample.graph.inputWindowUs = input.windowUs;
+            sample.graph.inputTargetUs = graphInterval.inputPercentileEnabled ? input.targetUs :
+                decision.requestedPlayoutDelayUs;
+            sample.graph.inputTargetValid = graphInterval.inputPercentileEnabled ? input.evidenceValid :
+                graphInterval.averageValid;
+            sample.graph.inputTargetCapped = graphInterval.inputPercentileEnabled ? input.clipped :
+                decision.playoutCapacityLimited;
+            sample.graph.inputProbabilityPpm = m_TimingController->parameters().playoutOnTimeTargetPerMillion;
+            sample.graph.inputWindowUs = graphInterval.scoreWindowUs;
             // Profile allowance remains known while reset evidence is unavailable.
-            sample.graph.inputToleranceUs = m_TimingController->parameters().playoutInputPercentileToleranceUs;
+            sample.graph.inputToleranceUs = graphInterval.toleranceUs;
             sample.graph.inputCoverageWindowUs = input.reportingWindowUs;
             sample.graph.inputSamples = input.reportingWindowUs ? input.reportingEligible : input.recentEligible;
             sample.graph.inputAbsorbed = input.reportingWindowUs ? input.reportingAbsorbed : input.recentAbsorbed;
             sample.graph.inputMissed = input.reportingWindowUs ? input.reportingMissed : input.recentMissed;
             sample.graph.trajectoryCarryUs = decision.trajectory.carryUs;
             sample.graph.toleranceUs = m_TimingController->intervalToleranceUs();
+            sample.graph.clientTimingHitch = graphInterval.update.frame == frame.frameNumber() &&
+                graphInterval.update.atUs == telemetry.schedulingBoundaryUs &&
+                graphInterval.update.clientTimingHitch;
             sample.graph.sourceTimeUs = decision.sourceTimeUs;
             sample.graph.cadenceRetimingUs = decision.cadenceSmoothingUs + decision.readinessBudgetUs;
             sample.graph.sourceTimingValid = decision.usedRtpTimestamp &&
                 !decision.rebased && !decision.phaseDiscontinuity && !externalRebaseApplied;
             sample.graph.networkReadyUs = frame.reassembledUs();
             sample.graph.decoderOutputUs = frame.decoderOutputUs();
-            // Preserve known completion only. An asynchronous decoder output
-            // alone cannot prove that its GPU work fit inside the buffer.
-            sample.graph.decoderReadyUs = preparedAhead ? telemetry.preparationStage.decodeReadyUs :
-                (decodeReadiness.completionObserved || frame.decoderOutputComplete() ?
-                    frame.decodeCompleteUs() : 0);
+            sample.graph.decoderReadyUs = bufferPoint.decoderReadyUs;
+            sample.graph.decoderReadyUpperBound = bufferPoint.decoderReadyUpperBound;
             sample.graph.discontinuity = decision.rebased || decision.phaseDiscontinuity || externalRebaseApplied;
             sample.graph.backend = feedback.nativeBackendValid ? uint32_t(feedback.nativeBackend) : 0;
             sample.graph.idValid = feedback.submissionIdValid;
@@ -1117,8 +1164,21 @@ bool VrrPacingWorker::dequeueFrame(QueuedFrame& frame,
     QMutexLocker lock(&m_FrameQueueLock);
     while (!isStopping() && !m_Suspended.load() &&
             m_PendingWindowStateFlags.load() == 0 && m_FrameQueue.empty()) {
+        const auto nextSlotUs = std::exchange(m_GapNextSlotUs, uint64_t(0));
+        if (nextSlotUs) {
+            const auto priorId = m_GapAnchorPresentId;
+            m_GapAnchorTargetUs = 0;
+            lock.unlock();
+            if (!m_FrameQueueDepth.load() && !isStopping() && !m_Suspended.load() &&
+                    !m_PendingWindowStateFlags.load())
+                m_Presenter->refreshDisplayedFrame(priorId, nextSlotUs, m_TimingController->displayPeriodUs());
+            lock.relock();
+            continue;
+        }
         m_FrameQueueNotEmpty.wait(&m_FrameQueueLock);
     }
+    m_GapNextSlotUs = 0;
+    m_GapAnchorTargetUs = 0;
 
     if (isStopping()) {
         return false;
@@ -1435,7 +1495,12 @@ void VrrPacingWorker::noteSettledDelay(uint64_t nowUs, uint64_t delayUs)
 {
     // Sample once per second after the first half minute: early delay still
     // reflects the starting value rather than what this setup needs.
-    if (!m_FirstDecisionUs) m_FirstDecisionUs = nowUs;
+    if (!m_FirstDecisionUs) {
+        m_FirstDecisionUs = nowUs;
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "VRR startup reserve: source=%s applied_us=%llu",
+                    m_TraceParameters.playoutDelayStartSeedValid ? "cache" : "cold",
+                    static_cast<unsigned long long>(delayUs));
+    }
     if (nowUs - m_FirstDecisionUs < kSettledDelayWarmupUs ||
             (m_LastSettledDelaySampleUs && nowUs - m_LastSettledDelaySampleUs < 1000000) ||
             m_SettledDelaySamples.size() >= 36000) {
@@ -1472,14 +1537,17 @@ void VrrPacingWorker::publishReceiveDeadline(const PacedFrame& frame,
     m_DecodeGpuCost.observeGpuCompletion(
         frame.decodeSubmitUs(), frame.decoderOutputUs(), frame.decodeCompleteUs(),
         frame.decoderOutputComplete());
-    if (m_DecodeGpuCost.ready() && m_PresentCallCost.ready()) {
+    const bool timedAbsorb = m_TimingController->parameters().nativeScheduledAbsorb();
+    if (m_DecodeGpuCost.ready() && m_PresentCallCost.ready() &&
+            (!timedAbsorb || m_PreparationCost.ready())) {
         // A decode submitted from here on would still be running when this
-        // frame is presented. The window closes when the Present call returns;
-        // the expected close only decides whether a hold is affordable.
-        const uint64_t startUs = decision.targetUs -
-            std::min(decision.targetUs, m_DecodeGpuCost.percentileUs());
+        // frame is enqueued. Timed Absorb enqueues once preparation ends.
+        // The later display deadline still decides whether a hold is affordable.
+        const uint64_t enqueueUs = timedAbsorb ?
+            decision.renderStartUs + m_PreparationCost.percentileUs() : decision.targetUs;
+        const uint64_t startUs = enqueueUs - std::min(enqueueUs, m_DecodeGpuCost.percentileUs());
         VrrReceiveDeadline::publishPresentWindow(
-            startUs, decision.targetUs + m_PresentCallCost.percentileUs());
+            startUs, enqueueUs + m_PresentCallCost.percentileUs());
     }
     if (!m_RecentDuration.ready()) {
         return;
@@ -1551,6 +1619,7 @@ void VrrPacingWorker::recordFrameCompletion(const QueuedFrame& queuedFrame,
     row.lostPackets = frame.lostPackets();
     row.timestampValid = frame.timestampValid();
     row.decodeCompleteUs = frame.decodeCompleteUs();
+    row.decodeCompletionExact = frame.decodeCompletionExact();
     row.decoderOutputUs = frame.decoderOutputUs();
     row.latencyMode = m_Config.latencyMode;
     row.receiveUs = frame.receiveUs();

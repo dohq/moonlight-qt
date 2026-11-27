@@ -293,8 +293,7 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
                        bool enablePacing, bool enableVsync,
                        bool enableVrr, int vrrDisplayRefreshHz,
                        bool smoothVrrFrameTiming, const QString& calibrationKey,
-                       int vrrLatencyMode, VrrTimingOptions vrrTimingOptions,
-                       bool absorbVrrMicrostutter)
+                       int vrrLatencyMode, VrrTimingOptions vrrTimingOptions, bool ultraLowLatencyVrr)
 {
     m_MaxVideoFps = maxVideoFps;
     m_RendererAttributes = m_VsyncRenderer->getRendererAttributes();
@@ -309,7 +308,6 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
         config.streamRateHz = maxVideoFps;
         config.displayRefreshHz = vrrDisplayRefreshHz;
         config.smoothFrameTiming = smoothVrrFrameTiming;
-        config.absorbMicrostutter = smoothVrrFrameTiming && absorbVrrMicrostutter;
         config = vrrProductionSessionConfig(config);
         VrrFallbackReason fallbackReason = VrrFallbackReason::NoFallback;
         if (!calibrationKey.isEmpty()) {
@@ -351,6 +349,10 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
             else {
                 fallbackReason = presenter->checkSupport();
                 if (fallbackReason == VrrFallbackReason::NoFallback) {
+                    if (ultraLowLatencyVrr && !presenter->supportsUltraLowLatencyVrr()) {
+                        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                                    "Ultra Low Latency VRR: playback presenter unavailable; retaining the negotiated stream rate");
+                    }
                     m_VrrWorker = std::make_unique<VrrPacingWorker>(
                         presenter, config, &m_Telemetry);
                     if (m_VrrWorker->start()) {
@@ -358,7 +360,6 @@ bool Pacer::initialize(SDL_Window* window, int maxVideoFps,
                         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                     "VRR pacing: target %d Hz with %d FPS stream (adaptive timestamp playout, frame timing %s, buffer %.2f frames, target %.2f%%, history %d s, tolerance %.2f ms)",
                                     m_DisplayFps, m_MaxVideoFps,
-                                    config.absorbMicrostutter ? "smoothed, absorbing microstutter" :
                                     config.smoothFrameTiming ? "smoothed" : "follows host timestamps",
                                     config.timingOptions.bufferPerMille / 1000.0,
                                     config.timingOptions.targetHundredths / 100.0,

@@ -59,7 +59,7 @@ jobs:
             qml6-module-qtqml-workerscript qml6-module-qtqml-models qml6-module-qtquick-window qml6-module-qtquick python3-pip nasm libgbm-dev libdrm-dev libfreetype-dev libasound2-dev \
             libdbus-1-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libglu1-mesa-dev libibus-1.0-dev libpulse-dev libudev-dev libx11-dev libxcursor-dev \
             libxext-dev libxi-dev libxinerama-dev libxkbcommon-dev libxrandr-dev libxss-dev libxt-dev libxv-dev libxxf86vm-dev libxcb-dri3-dev libx11-xcb-dev \
-            libxfixes-dev libxtst-dev wayland-protocols libopus-dev libvdpau-dev libgl-dev libpipewire-0.3-dev liburing-dev vulkan-sdk cmake ccache
+            libxfixes-dev libxtst-dev wayland-protocols libopus-dev libvdpau-dev libgl-dev libpipewire-0.3-dev liburing-dev vulkan-sdk cmake ccache xdotool
           sudo pip3 install meson
           mkdir -p dep_root/{bin,include,lib}
           echo "DEP_ROOT=$PWD/dep_root" >> "${GITHUB_ENV}"
@@ -243,8 +243,8 @@ jobs:
           g++ -std=c++17 -fsyntax-only -Iapp/streaming scripts/linux-gpu-capability.cpp
           scripts/build-appimage.sh
 
-      - name: Test nightly updater and DualSense haptics
-        if: contains(inputs.ci_version, '-daily.')
+      # Run the release gates in branch and PR CI too, using the same older Qt as the packaged app.
+      - name: Test Linux release regressions
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -258,8 +258,7 @@ jobs:
           (cd build/nightly-tests-gpu && qmake6 ../../tests/vrr/gpuperformancehold.pro && make -j"$BUILD_JOBS" && ./tst_gpuperformancehold)
           bash scripts/test-linux-integration.sh qmake6
 
-      - name: Verify nightly AppImage payload and embedded version
-        if: contains(inputs.ci_version, '-daily.')
+      - name: Verify AppImage payload and embedded version
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -276,6 +275,10 @@ jobs:
           # Exercise the packaged X11 plugin; offscreen is intentionally not bundled.
           QT_QPA_PLATFORM=xcb xvfb-run -a squashfs-root/AppRun --version > version.txt
           grep -Fx "Moonlight $CI_VERSION" version.txt
+          # Launch the actual host screen. --version exits before loading QML.
+          XDG_CONFIG_HOME="$PWD/config" XDG_CACHE_HOME="$PWD/cache" \
+            QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software \
+            timeout 30s xvfb-run -a bash "$GITHUB_WORKSPACE/scripts/smoke-appimage-startup.sh" "$PWD/squashfs-root/AppRun"
           bash "$GITHUB_WORKSPACE/scripts/smoke-linux-wayland.sh" "$PWD/squashfs-root/AppRun" --version > wayland-version.txt
           grep -Fx "Moonlight $CI_VERSION" wayland-version.txt
 

@@ -1,4 +1,5 @@
 QT += core quick network quickcontrols2 svg
+win32:greaterThan(QT_MAJOR_VERSION, 5): QT += gui-private
 CONFIG += c++17
 
 unix:!macx {
@@ -70,6 +71,10 @@ macx:!disable-prebuilts {
 unix:if(!macx|disable-prebuilts) {
     CONFIG += link_pkgconfig
     PKGCONFIG += openssl sdl2 SDL2_ttf
+    linux:packagesExist(alsa) {
+        PKGCONFIG += alsa
+        DEFINES += HAVE_DUALSENSE_ALSA
+    }
 
     # We have our own optimized libopus.a for Steam Link
     if(!config_SL|disable-prebuilts) {
@@ -216,6 +221,7 @@ SOURCES += \
     streaming/audio/microphonecapture.cpp \
     gui/computermodel.cpp \
     gui/appmodel.cpp \
+    gui/recentappsmodel.cpp \
     streaming/bandwidth.cpp \
     streaming/streamutils.cpp \
     backend/autoupdatechecker.cpp \
@@ -233,6 +239,7 @@ HEADERS += \
     streaming/video/videothreadpriority.h \
     streaming/video/timinggraph.h \
     streaming/input/dualsensehid.h \
+    streaming/input/dualsensebtaudio.h \
     streaming/input/steamcontroller/steamcontrollerprotocol.h \
     streaming/input/steamcontroller/steamcontrollerattributes.h \
     streaming/input/steamcontroller/steamcontrollercore.h \
@@ -268,6 +275,7 @@ HEADERS += \
     cli/startstream.h \
     settings/streamingpreferences.h \
     settings/vrrtimingoptions.h \
+    diagnostics/asynclogwriter.h \
     diagnostics/diagnosticcapture.h \
     diagnostics/gputrace.h \
     diagnostics/diagnosticzip.h \
@@ -288,6 +296,7 @@ HEADERS += \
     gui/computermodel.h \
     gui/onlinecomputerentries.h \
     gui/appmodel.h \
+    gui/recentappsmodel.h \
     streaming/video/decoder.h \
     streaming/vrrratepolicy.h \
     streaming/bandwidth.h \
@@ -333,6 +342,7 @@ ffmpeg {
         streaming/video/ffmpeg-renderers/pacer/vrr/vrrtypes.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/inputbuffer.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/inputgoalbuffer.h \
+        streaming/video/ffmpeg-renderers/pacer/vrr/intervalscore.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/phasetrajectory.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/presentationtiming.h \
         streaming/video/ffmpeg-renderers/pacer/vrr/prediction.h \
@@ -504,6 +514,7 @@ win32:!winrt {
         streaming/video/ffmpeg-renderers/presentationclock.h \
         streaming/video/ffmpeg-renderers/dxgipresent.h \
         streaming/video/ffmpeg-renderers/dxgiwaitable.h \
+        streaming/video/ffmpeg-renderers/d3d11decodecompletion.h \
         streaming/video/ffmpeg-renderers/d3d11fencewait.h \
         streaming/video/ffmpeg-renderers/d3d11presentpolicy.h \
         streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.h

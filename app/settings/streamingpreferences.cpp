@@ -36,7 +36,6 @@
 #define SER_VRRLATENCYMODE "vrrlatencymode"
 #define SER_VRRTIMINGPRESETREVISION "vrrtimingpresetrevision"
 #define SER_SMOOTHVRRFRAMETIMING "smoothvrrframetiming"
-#define SER_ABSORBVRRMICROSTUTTER "absorbvrrmicrostutter"
 #define SER_HIGHPERFORMANCEGPUPOWER "highperformancegpupower"
 #define SER_TRACEVRRFRAMES "tracevrrframes"
 #define SER_GAMEOPTS "gameopts"
@@ -88,7 +87,7 @@
 #define SER_RENDERER "renderer"
 
 #define CURRENT_DEFAULT_VER 2
-#define CURRENT_VRR_TIMING_PRESET_REVISION 4
+#define CURRENT_VRR_TIMING_PRESET_REVISION 5
 
 static StreamingPreferences* s_GlobalPrefs;
 
@@ -166,11 +165,13 @@ void StreamingPreferences::reload()
     autoAdjustBitrate = settings.value(SER_AUTOADJUSTBITRATE, true).toBool();
     enableVsync = settings.value(SER_VSYNC, true).toBool();
     enableVrr = settings.value(SER_ENABLEVRR, false).toBool();
-    // Waitable DXGI is the Windows VRR default, independent of the retired opt-in.
+    ultraLowLatencyVrr = settings.value("ultralowlatencyvrr", false).toBool();
+    // DXGI queue admission is automatic when the fallback chain supports it.
     settings.remove(QStringLiteral("experimentaldxgiwaitable"));
     // VRR adaptive presentation always requires tearing permission. Remove
     // the retired override so stale profiles cannot disable native VRR.
     settings.remove(QStringLiteral("allowvrrtearing"));
+    settings.remove(QStringLiteral("vrrallowtearing"));
     vrrLatencyMode = VLM_BALANCED;
     bool haveSavedVrrLatencyMode = false;
     if (settings.contains(SER_VRRLATENCYMODE)) {
@@ -197,7 +198,11 @@ void StreamingPreferences::reload()
         // Saved presets had no separate preset/custom marker. Migrate only
         // the complete old tuple for the explicitly saved mode; any edited
         // value makes it custom and must survive the new preset defaults.
-        const VrrTimingOptions previousPreset = savedPresetRevision == 3 ?
+        const VrrTimingOptions previousPreset = savedPresetRevision == 4 ?
+            (vrrLatencyMode == VLM_LOW_LATENCY ? VrrTimingOptions{500, 9900, 60, 500} :
+             vrrLatencyMode == VLM_SMOOTH ? VrrTimingOptions{2000, 9995, 300, 500} :
+                                          VrrTimingOptions{1000, 9950, 120, 500}) :
+            savedPresetRevision == 3 ?
             (vrrLatencyMode == VLM_LOW_LATENCY ? VrrTimingOptions{500, 9900, 60, 500} :
              vrrLatencyMode == VLM_SMOOTH ? VrrTimingOptions{4000, 9995, 300, 500} :
                                           VrrTimingOptions{1000, 9950, 120, 500}) :
@@ -218,13 +223,14 @@ void StreamingPreferences::reload()
             savedVrrTimingOptions.historySeconds == previousPreset.historySeconds &&
             savedVrrTimingOptions.toleranceUs == previousPreset.toleranceUs) {
             m_VrrTimingOptions = VrrTimingOptions::preset(vrrLatencyMode);
+            settings.setValue("vrrbufferpermille", vrrBufferPerMille());
             settings.setValue("vrrtargethundredths", vrrTargetHundredths());
             settings.setValue("vrrtoleranceus", vrrToleranceUs());
         }
         settings.setValue(SER_VRRTIMINGPRESETREVISION, CURRENT_VRR_TIMING_PRESET_REVISION);
     }
     smoothVrrFrameTiming = settings.value(SER_SMOOTHVRRFRAMETIMING, true).toBool();
-    absorbVrrMicrostutter = settings.value(SER_ABSORBVRRMICROSTUTTER, false).toBool();
+    settings.remove("absorbvrrmicrostutter");
     highPerformanceGpuPower = settings.value(SER_HIGHPERFORMANCEGPUPOWER, false).toBool();
     traceVrrFrames = settings.value(SER_TRACEVRRFRAMES, false).toBool();
     settings.remove("vrrdiagnosticmode"); // Retired, unpublished timing comparison selector.
@@ -286,6 +292,9 @@ void StreamingPreferences::reload()
     uiDisplayMode = static_cast<UIDisplayMode>(settings.value(SER_UIDISPLAYMODE,
                                                static_cast<int>(settings.value(SER_STARTWINDOWED, true).toBool() ? UIDisplayMode::UI_WINDOWED
                                                                                                                  : UIDisplayMode::UI_MAXIMIZED)).toInt());
+    uiLastHostUuid = settings.value("ui/lastHostUuid").toString();
+    uiReducedMotion = settings.value("ui/reducedMotion", false).toBool();
+    uiControllerFullscreen = settings.value("ui/controllerFullscreen", true).toBool();
     language = static_cast<Language>(settings.value(SER_LANGUAGE,
                                                     static_cast<int>(Language::LANG_AUTO)).toInt());
 
@@ -448,6 +457,7 @@ void StreamingPreferences::save()
     settings.setValue(SER_AUTOADJUSTBITRATE, autoAdjustBitrate);
     settings.setValue(SER_VSYNC, enableVsync);
     settings.setValue(SER_ENABLEVRR, enableVrr);
+    settings.setValue("ultralowlatencyvrr", ultraLowLatencyVrr);
     settings.setValue(SER_VRRLATENCYMODE, vrrLatencyMode);
     settings.setValue(SER_VRRTIMINGPRESETREVISION, CURRENT_VRR_TIMING_PRESET_REVISION);
     settings.setValue("vrrbufferpermille", vrrBufferPerMille());
@@ -459,7 +469,6 @@ void StreamingPreferences::save()
     settings.remove("gamescoperepaint");
     settings.remove("gamescopeforcecomposition");
     settings.setValue(SER_SMOOTHVRRFRAMETIMING, smoothVrrFrameTiming);
-    settings.setValue(SER_ABSORBVRRMICROSTUTTER, absorbVrrMicrostutter);
     settings.setValue(SER_HIGHPERFORMANCEGPUPOWER, highPerformanceGpuPower);
     settings.setValue(SER_TRACEVRRFRAMES, traceVrrFrames);
     settings.remove("v2queue"); // The interval queue is now the production policy.
@@ -491,6 +500,9 @@ void StreamingPreferences::save()
     settings.setValue(SER_RENDERER, static_cast<int>(rendererSelection));
     settings.setValue(SER_WINDOWMODE, static_cast<int>(windowMode));
     settings.setValue(SER_UIDISPLAYMODE, static_cast<int>(uiDisplayMode));
+    settings.setValue("ui/lastHostUuid", uiLastHostUuid);
+    settings.setValue("ui/reducedMotion", uiReducedMotion);
+    settings.setValue("ui/controllerFullscreen", uiControllerFullscreen);
     settings.setValue(SER_LANGUAGE, static_cast<int>(language));
     settings.setValue(SER_DEFAULTVER, CURRENT_DEFAULT_VER);
     settings.setValue(SER_SWAPMOUSEBUTTONS, swapMouseButtons);
@@ -573,7 +585,7 @@ QStringList StreamingPreferences::getMicDevices() const
     return names;
 }
 
-QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRates) const
+QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRates, int fpsLimit) const
 {
     std::vector<int> rates;
     rates.reserve(refreshRates.size());
@@ -585,8 +597,13 @@ QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRate
         }
     }
 
-    const std::vector<VrrFpsChoice> choices = VrrRatePolicy::buildChoices(
-        rates, fps);
+#ifdef Q_OS_WIN
+    const bool windowsVrrEnabled = enableVsync && enableVrr;
+#else
+    const bool windowsVrrEnabled = false;
+#endif
+    const std::vector<VrrFpsChoice> choices =
+        VrrRatePolicy::buildChoices(rates, fps, windowsVrrEnabled, fpsLimit);
     QVariantList result;
     for (const VrrFpsChoice& choice : choices) {
         QVariantMap item;
@@ -597,6 +614,9 @@ QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRate
         case VrrFpsChoiceKind::Fixed:
             item.insert("kind", "fixed");
             break;
+        case VrrFpsChoiceKind::LowLatencyVrr:
+            item.insert("kind", "low-latency-vrr");
+            break;
         case VrrFpsChoiceKind::Custom:
             item.insert("kind", "custom");
             break;
@@ -606,6 +626,11 @@ QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRate
     }
 
     return result;
+}
+
+int StreamingPreferences::fpsAfterVrrToggle(int refreshHz, bool enabled) const
+{
+    return VrrRatePolicy::rateAfterVrrToggle(fps, refreshHz, enabled);
 }
 
 int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool yuv444)
@@ -705,8 +730,111 @@ void StreamingPreferences::setVrrHistorySeconds(int value)
 
 void StreamingPreferences::setVrrToleranceUs(int value)
 {
-    value = ((qBound(250, value, 2000) + 125) / 250) * 250;
+    value = VrrTimingOptions::resolvedTolerance(value);
     if (value == vrrToleranceUs()) return;
     m_VrrTimingOptions.toleranceUs = value;
     emit vrrTimingChanged();
+}
+
+void StreamingPreferences::rememberUiSelection(const QString& hostUuid, int appId)
+{
+    if (hostUuid.isEmpty()) return;
+    QSettings settings;
+    uiLastHostUuid = hostUuid;
+    settings.setValue("ui/lastHostUuid", hostUuid);
+    if (appId > 0) settings.setValue("ui/selectedApps/" + hostUuid, appId);
+    emit uiPreferencesChanged();
+}
+
+int StreamingPreferences::selectedUiApp(const QString& hostUuid) const
+{
+    return QSettings().value("ui/selectedApps/" + hostUuid, 0).toInt();
+}
+
+QVariantList StreamingPreferences::recentUiApps(const QString& hostUuid) const
+{
+    if (hostUuid.isEmpty()) return {};
+    // INI settings can deserialize integer list entries as strings. Return a
+    // canonical list so history identity and deduplication survive a restart.
+    QVariantList history;
+    const auto stored = QSettings().value("ui/recentApps/" + hostUuid).toList();
+    for (const auto& value : stored) {
+        bool ok = false;
+        const int id = value.toInt(&ok);
+        if (ok && id > 0 && !history.contains(id)) history.append(id);
+        if (history.size() == 20) break;
+    }
+    return history;
+}
+
+void StreamingPreferences::recordUiPlay(const QString& hostUuid, int appId)
+{
+    if (hostUuid.isEmpty() || appId <= 0) return;
+    auto history = recentUiApps(hostUuid);
+    history.removeAll(appId);
+    history.prepend(appId);
+    // Keep successful-session order even if the system clock moves backwards.
+    while (history.size() > 20) history.removeLast();
+    QSettings().setValue("ui/recentApps/" + hostUuid, history);
+    emit recentUiAppsChanged(hostUuid);
+}
+
+static QString appVideoSettingsKey(const QString& hostUuid, int appId)
+{
+    if (hostUuid.isEmpty() || appId <= 0) return {};
+    return QStringLiteral("stream/appVideo/%1/%2").arg(hostUuid).arg(appId);
+}
+
+static QVariantMap validatedAppVideoOverrides(const QVariantMap& overrides)
+{
+    QVariantMap result;
+    const auto resolution = overrides.value(QStringLiteral("resolution")).toSize();
+    if (resolution.width() >= 256 && resolution.width() <= 8192 &&
+            resolution.height() >= 256 && resolution.height() <= 8192) {
+        result.insert(QStringLiteral("resolution"), resolution);
+    }
+    const int fps = overrides.value(QStringLiteral("fps")).toInt();
+    if (fps >= 10 && fps <= 9999) {
+        result.insert(QStringLiteral("fps"), fps);
+    }
+    const int bitrate = overrides.value(QStringLiteral("bitrateKbps")).toInt();
+    if (bitrate >= 500 && bitrate <= 3000000) {
+        result.insert(QStringLiteral("bitrateKbps"), bitrate);
+    }
+    const auto hdr = overrides.value(QStringLiteral("hdr"));
+    if (hdr.userType() == QMetaType::Bool) {
+        result.insert(QStringLiteral("hdr"), hdr.toBool());
+    }
+    return result;
+}
+
+QVariantMap StreamingPreferences::appVideoOverrides(const QString& hostUuid, int appId) const
+{
+    const QString key = appVideoSettingsKey(hostUuid, appId);
+    if (key.isEmpty()) return {};
+    return validatedAppVideoOverrides(QSettings().value(key).toMap());
+}
+
+void StreamingPreferences::saveAppVideoOverrides(const QString& hostUuid, int appId, const QVariantMap& overrides)
+{
+    const QString key = appVideoSettingsKey(hostUuid, appId);
+    if (key.isEmpty()) return;
+
+    QSettings settings;
+    const auto validated = validatedAppVideoOverrides(overrides);
+    if (validated.isEmpty()) settings.remove(key);
+    else settings.setValue(key, validated);
+    emit appVideoOverridesChanged(hostUuid, appId);
+}
+
+StreamingPreferences::StreamVideoSettings StreamingPreferences::videoSettingsForApp(const QString& hostUuid, int appId) const
+{
+    const auto overrides = appVideoOverrides(hostUuid, appId);
+    return {
+        overrides.value(QStringLiteral("resolution"), QSize(width, height)).toSize(),
+        overrides.value(QStringLiteral("fps"), fps).toInt(),
+        overrides.value(QStringLiteral("bitrateKbps"), bitrateKbps).toInt(),
+        overrides.value(QStringLiteral("hdr"), enableHdr).toBool(),
+        overrides.contains(QStringLiteral("bitrateKbps")),
+    };
 }
