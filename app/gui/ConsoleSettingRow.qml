@@ -53,7 +53,12 @@ Item {
         height: implicitHeight
         z: 2
     }
-    Item { id: editorHolder; width: row.desktop ? Math.min(250, row.width * 0.38) : Math.min(Style.px(280, row.Window.window), Math.round(row.width * 0.43)); x: row.width - width - Style.px(16, row.Window.window); y: (row.height - (row.editor ? row.editor.implicitHeight : 0)) / 2; height: row.editor ? row.editor.implicitHeight : 0 }
+    // A selector widens past its usual column rather than eliding the current
+    // choice, but only into space the label does not need.
+    readonly property real editorColumnWidth: desktop ? Math.min(250, width * 0.38) : Math.min(Style.px(280, Window.window), Math.round(width * 0.43))
+    readonly property real selectionWidth: editor && editor.desiredWidth !== undefined ? Math.ceil(editor.leftPadding + editor.contentItem.implicitWidth + editor.rightPadding) : 0
+    readonly property real spareWidth: Math.min(width * 0.65, width - (labelItem ? labelItem.implicitWidth : 0) - Style.px(56, Window.window))
+    Item { id: editorHolder; width: Math.max(row.editorColumnWidth, Math.min(row.selectionWidth, row.spareWidth)); x: row.width - width - Style.px(16, row.Window.window); y: (row.height - (row.editor ? row.editor.implicitHeight : 0)) / 2; height: row.editor ? row.editor.implicitHeight : 0 }
     MouseArea { width: editorHolder.x; height: row.desktop ? (row.labelItem ? row.labelItem.implicitHeight + 8 : 24) : parent.height; enabled: !row.editor || row.editor.enabled; onClicked: { row.forceActiveFocus(); row.activateSetting() } }
     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Style.outline }
     ConsoleFocus { focused: row.rowFocused; radius: Style.px(6, row.Window.window) }
