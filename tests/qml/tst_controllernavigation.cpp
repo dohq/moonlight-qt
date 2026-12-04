@@ -1868,8 +1868,14 @@ ApplicationWindow {
         if (controller) {
             const auto scale = qBound(0.75, qMin(root->width() / 1280.0, root->height() / 720.0), 3.0);
             QCOMPARE(dialog->property("width").toInt(), qRound(780 * scale));
-            QCOMPARE(dialog->property("height").toInt(), qRound(440 * scale));
+            QVERIFY(dialog->property("height").toInt() >= qRound(440 * scale));
         }
+        // The connection form must not hide controls behind its scroll view
+        // while the window has room to show them.
+        flushLayout();
+        const auto margin = root->property("uiScale").toDouble() * 32;
+        QTRY_VERIFY(dialog->property("height").toDouble() >=
+                    qMin(dialog->property("implicitHeight").toDouble(), root->height() - margin) - 1);
         capture("connection");
         auto* run = visualItem(root->contentItem(), "pyrowaveCalibrationRun");
         auto* host = visualItem(root->contentItem(), "pyrowaveCalibrationHost");

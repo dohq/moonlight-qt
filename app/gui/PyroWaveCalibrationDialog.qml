@@ -15,7 +15,10 @@ NavigableDialog {
     parent: Overlay.overlay
     title: qsTr("Calibrate PyroWave")
     width: Math.min(Style.px(780, hostWindow), parent.width - Style.px(32, hostWindow))
-    height: Math.min(Style.px(decoder ? 670 : 440, hostWindow), parent.height - Style.px(32, hostWindow))
+    // The connection form grows past its design height when its text needs it;
+    // the decoder page has a scrolling list and keeps a fixed height.
+    height: Math.min(decoder ? Style.px(670, hostWindow) : Math.max(Style.px(440, hostWindow), implicitHeight),
+                     parent.height - Style.px(32, hostWindow))
     focus: true
     signal applyFormat(var option, int paceMbps)
 
@@ -154,7 +157,8 @@ NavigableDialog {
             contentHeight: form.height
             Column {
                 id: form
-                width: connection.availableWidth
+                // The scroll bar overlays the view, so leave it a gutter.
+                width: connection.availableWidth - (height > connection.availableHeight ? connection.ScrollBar.vertical.width : 0)
                 spacing: Style.px(10, dialog.hostWindow)
                 ConsoleText { text: qsTr("Host") }
                 AutoResizingComboBox {
@@ -244,7 +248,7 @@ NavigableDialog {
             keyNavigationEnabled: false
             enabled: count > 0 && !dialog.running
             activeFocusOnTab: true
-            ScrollBar.vertical: ScrollBar {}
+            ScrollBar.vertical: ScrollBar { id: resultsScrollBar }
             function move(delta) {
                 var index = currentIndex + delta
                 if (index < 0) back.forceActiveFocus()
@@ -262,7 +266,7 @@ NavigableDialog {
             // events on the row so the pointer button cannot consume confirm.
             delegate: Item {
                 id: resultRow
-                width: formats.width
+                width: formats.width - (formats.contentHeight > formats.height ? resultsScrollBar.width : 0)
                 height: Style.px(54, dialog.hostWindow)
 
                 ConsoleButton {
