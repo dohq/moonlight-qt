@@ -24,7 +24,7 @@ ApplicationWindow {
     minimumWidth: 800
     minimumHeight: 500
     color: Style.background
-    readonly property bool compactDesktop: SystemProperties.hasDesktopEnvironment && SdlGamepadKeyNavigation.connectedGamepads === 0
+    readonly property bool compactDesktop: !SystemProperties.isGamescopeSession && SystemProperties.hasDesktopEnvironment && SdlGamepadKeyNavigation.connectedGamepads === 0
     readonly property real uiScale: Style.windowScale(window)
     font.family: "Inter"
     font.pixelSize: Style.typeSize("body", window)
@@ -35,6 +35,8 @@ ApplicationWindow {
     Material.foreground: Style.text
     readonly property bool toolbarFocused: homeButton.activeFocus || pcsButton.activeFocus || settingsButton.activeFocus
     readonly property bool controllerInput: SdlGamepadKeyNavigation.inputMethod === "controller"
+    // Gamescope can fill the display without reporting Window.FullScreen to Qt.
+    readonly property bool largeGameActionLayout: SystemProperties.isGamescopeSession || visibility === Window.FullScreen
     property bool uiDisplayReady: false
     property bool controllerFullscreenRequested: false
     // -1 follows the startup policy; explicit choices last for this app session.
@@ -153,12 +155,15 @@ ApplicationWindow {
         else showPcs()
     }
     function controllerLabel(action) {
+        if (!controllerInput && action === "triggers") return "Ctrl+PgUp / PgDn"
         if (!controllerInput) return action === "confirm" ? "Enter" : action === "back" ? "Esc" : action === "options" ? "Menu" : action === "done" ? "Enter" : "PgUp / PgDn"
         var family = SdlGamepadKeyNavigation.controllerFamily
         var swapped = StreamingPreferences.swapFaceButtons
+        if (action === "triggers") return family === "playstation" ? "L2 / R2" : family === "nintendo" ? "ZL / ZR" : "LT / RT"
+        if (action === "done") return family === "playstation" ? "R2" : family === "nintendo" ? "ZR" : "RT"
         if (action === "sections") return family === "playstation" ? "L1 / R1" : family === "nintendo" ? "L / R" : "LB / RB"
         var labels = family === "playstation" ? ["×", "○", "□", "△"] : family === "nintendo" ? ["B", "A", "Y", "X"] : ["A", "B", "X", "Y"]
-        return action === "done" ? labels[swapped ? 2 : 3] : action === "confirm" ? labels[swapped ? 1 : 0] : action === "back" ? labels[swapped ? 0 : 1] : labels[swapped ? 3 : 2]
+        return action === "confirm" ? labels[swapped ? 1 : 0] : action === "back" ? labels[swapped ? 0 : 1] : labels[swapped ? 3 : 2]
     }
 
 
@@ -421,7 +426,7 @@ ApplicationWindow {
         }
     }
     footer: Item {
-        height: toolBar.visible ? Style.px(56, window) : 0; visible: toolBar.visible
+        height: visible ? Style.px(56, window) : 0; visible: toolBar.visible && !(stackView.currentItem instanceof SettingsView && stackView.currentItem.desktopPreferences)
         RowLayout {
             visible: !window.popupHasFocus()
             anchors.fill: parent; anchors.leftMargin: Style.px(64, window); anchors.rightMargin: Style.px(64, window)
@@ -471,7 +476,13 @@ ApplicationWindow {
     }
     Connections { target: AutoUpdateChecker; function onNotifyPrereleasesChanged() { updateButton.available = false; AutoUpdateChecker.start() } }
     Shortcut { sequences: [StandardKey.New]; onActivated: addPcDialog.open() }
-    Shortcut { sequences: [StandardKey.HelpContents]; enabled: SystemProperties.hasBrowser; onActivated: Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide") }
+    Shortcut {
+        sequences: [StandardKey.HelpContents]
+        readonly property var page: stackView.currentItem
+        readonly property bool contextual: page instanceof SettingsView && page.desktopPreferences
+        enabled: contextual ? page.optionsAvailable && !page.searching && !window.popupHasFocus() : SystemProperties.hasBrowser
+        onActivated: { if (contextual) page.optionsAction(); else Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide") }
+    }
 
     ErrorMessageDialog {
         id: noHwDecoderDialog
@@ -529,6 +540,8 @@ ApplicationWindow {
     ErrorMessageDialog {
         id: streamSegueErrorDialog
         objectName: "streamError"
+        title: qsTr("Stream error")
+        preferredMessageWidth: 640
 
         property bool quitAfter: false
 

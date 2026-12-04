@@ -17,6 +17,7 @@ macx:!disable-prebuilts {
 }
 INCLUDEPATH += $$PWD/../../app
 SOURCES += $$PWD/tst_vrrpreferences.cpp \
+    $$PWD/../../app/cli/commandlineparser.cpp \
     $$PWD/../../app/settings/streamingpreferences.cpp \
     $$PWD/../../app/streaming/vrrratepolicy.cpp \
     $$PWD/../../app/diagnostics/diagnosticcapture.cpp \

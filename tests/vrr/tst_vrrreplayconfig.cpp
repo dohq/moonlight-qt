@@ -127,15 +127,19 @@ void VrrReplayConfigTest::windowedSmoothingPolicyRoundTrip()
     QCOMPARE(restored.playoutSmoothingOwnMovement, uint64_t(0));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_smoothing_own_movement", 2}}, restored, error));
     QVERIFY(!applyVrrReplayControllerSnapshot(
-        {{"smoothing_mode", 10}}, parameters, error));
+        {{"smoothing_mode", 11}}, parameters, error));
     QCOMPARE(parameters.smoothingMode, uint64_t(2));
     VrrSessionConfig absorbing;
     const auto worker = vrrTimingParametersForSession(vrrProductionSessionConfig(VrrSessionConfig{}));
-    QCOMPARE(worker.smoothingMode, uint64_t(VrrSmoothingWorkerSourcePhase));
+    QCOMPARE(worker.smoothingMode, uint64_t(VrrSmoothingWorkerCeilingBounded));
     VrrTimingParameters restoredWorker;
     QVERIFY2(applyVrrReplayControllerSnapshot(vrrTimingParametersToJson(worker), restoredWorker, error), qPrintable(error));
     QVERIFY2(validateVrrCurrentPolicy(restoredWorker, error), qPrintable(error));
     auto intervalSnapshot = vrrTimingParametersToJson(worker);
+    intervalSnapshot["smoothing_mode"] = int(VrrSmoothingWorkerSourcePhase);
+    QVERIFY2(applyVrrReplayControllerSnapshot(intervalSnapshot, restoredWorker, error), qPrintable(error));
+    QCOMPARE(restoredWorker.smoothingMode, uint64_t(VrrSmoothingWorkerSourcePhase));
+    QVERIFY2(validateVrrCurrentPolicy(restoredWorker, error), qPrintable(error));
     intervalSnapshot["smoothing_mode"] = int(VrrSmoothingWorkerInterval);
     QVERIFY2(applyVrrReplayControllerSnapshot(intervalSnapshot, restoredWorker, error), qPrintable(error));
     QVERIFY2(validateVrrCurrentPolicy(restoredWorker, error), qPrintable(error));
@@ -297,10 +301,15 @@ void VrrReplayConfigTest::intrinsicProducerClockRoundTrip()
     QCOMPARE(restored.normalizedSourceIntrinsicDecodeGpu, uint64_t(0));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"normalized_source_intrinsic_decode_gpu", 2}}, restored, error));
     QCOMPARE(restored.normalizedSourceIntrinsicDecodeGpu, uint64_t(0));
-    QCOMPARE(production.playoutCeilingPhaseReplacement, uint64_t(3));
+    QCOMPARE(production.playoutCeilingPhaseReplacement, uint64_t(4));
     QCOMPARE(production.playoutOffsetSendSpanNormalization, uint64_t(1));
     QCOMPARE(production.preparationInitialSampleExcluded, uint64_t(2));
-    QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_ceiling_phase_replacement", 4}}, restored, error));
+    for (int revision : {3, 4}) {
+        QVERIFY2(applyVrrReplayControllerSnapshot({{"playout_ceiling_phase_replacement", revision}}, restored, error),
+                 qPrintable(error));
+        QCOMPARE(restored.playoutCeilingPhaseReplacement, uint64_t(revision));
+    }
+    QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_ceiling_phase_replacement", 5}}, restored, error));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"playout_offset_send_span_normalization", 2}}, restored, error));
     QVERIFY(!applyVrrReplayControllerSnapshot({{"preparation_initial_sample_excluded", 3}}, restored, error));
 }
@@ -325,6 +334,7 @@ void VrrReplayConfigTest::reseedNominalTargetPolicy()
     VrrTimingParameters historical;
     QCOMPARE(historical.playoutReseedNominalTarget, uint64_t(0));
     QVERIFY(vrrCaptureDefaultsControllerFieldToZero("playout_reseed_nominal_target"));
+    QVERIFY(vrrCaptureDefaultsControllerFieldToZero("fixed_refresh_slots"));
     QVERIFY(!vrrCaptureDefaultsControllerFieldToZero("playout_offset_reseed_frames"));
 
     const auto current = vrrTimingParametersForSession(VrrSessionConfig{}, false, false);
@@ -904,7 +914,7 @@ void VrrReplayConfigTest::adaptiveOnlyPolicyRoundTrip()
     QJsonObject snapshot{{"playout_adaptive_only", 1}};
     QVERIFY2(applyVrrReplayControllerSnapshot(snapshot, parameters, error), qPrintable(error));
     QCOMPARE(parameters.playoutAdaptiveOnly, uint64_t(1));
-    snapshot["playout_adaptive_only"] = 2;
+    snapshot["playout_adaptive_only"] = 3;
     QVERIFY(!applyVrrReplayControllerSnapshot(snapshot, parameters, error));
     QVERIFY(error.contains("playout_adaptive_only"));
     QCOMPARE(parameters.playoutAdaptiveOnly, uint64_t(1));

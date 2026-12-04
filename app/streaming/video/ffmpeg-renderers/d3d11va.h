@@ -33,13 +33,19 @@ public:
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary**) override;
     virtual bool prepareDecoderContextInGetFormat(AVCodecContext* context, AVPixelFormat pixelFormat) override;
     virtual void renderFrame(AVFrame* frame) override;
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override;
     virtual IVrrFramePresenter* getVrrFramePresenter() override;
 
     // DXGI can switch to interval one; composition always provides native
     // presentation ordering. Both can honor a protected slot without a CPU floor.
     virtual bool canLatchAdaptivePresent() const override { return true; }
-    bool alwaysSynchronizesAdaptivePresent() const override { return m_CompositionPresenter.active(); }
+    // A VRR display flips each frame as it is presented; fixed refresh with
+    // V-Sync waits for a refresh.
+    bool alwaysSynchronizesAdaptivePresent() const override {
+        return m_CompositionPresenter.active() || (m_DecoderParams.enableVsync && !m_DecoderParams.vrrDisplay);
+    }
     bool supportsScheduledPresentation() const override { return m_CompositionPresenter.active(); }
+    bool probeNativePresentation(bool, bool borderless) override;
     bool supportsUltraLowLatencyVrr() const override { return m_CompositionPresenter.active(); }
     bool supportsGapRefresh() const override { return m_CompositionGapRefresh; }
     void refreshDisplayedFrame(uint64_t priorId, uint64_t nextSlotUs, uint64_t periodUs) override;
@@ -105,7 +111,8 @@ private:
     bool initializeVrrPresentReadyFence();
     bool beginVrrPresentReady();
     bool finishVrrPresentReady(bool releasePresentationWhileWaiting);
-    HRESULT presentPreparedFrame(const DxgiPresentParameters& parameters);
+    HRESULT presentPreparedFrame(const DxgiPresentParameters& parameters,
+                                 VrrPresentFeedback* capture = nullptr);
     UINT legacyPresentFlags() const;
     void initializeVrrPresentationState(SDL_Window* window,
                                         DXGI_SWAP_CHAIN_DESC1* swapChainDesc);

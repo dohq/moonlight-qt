@@ -1973,6 +1973,26 @@ void testSoftwarePacedTearingAtRefreshCeiling()
     }
 }
 
+void testDueFrameCanTearBeforeNextRefresh()
+{
+    // The first frame was delayed. Its successor becomes due just after scanout
+    // started, so forcing a full refresh between submissions would miss this slot.
+    auto session = config(240, 120);
+    session.presentAtSourceDeadline = true;
+    session.smoothFrameTiming = false;
+    session = vrrProductionSessionConfig(session);
+    auto policy = vrrTimingParametersForSession(session);
+    VrrTimingController controller(session, true, policy);
+    const auto first = controller.schedule(frame(1, 0, true, 100000), 100000);
+    controller.noteSubmission(true, false, first.targetUs + 3000);
+    const auto ready = first.targetUs + 4200;
+    const auto due = controller.schedule(frame(2, 375, true, ready), ready);
+    expect(!due.latchedPresentation && !policy.nativeFlipProtection &&
+           controller.earliestSubmissionUs() == 0 &&
+           due.targetUs < first.targetUs + 3000 + controller.displayPeriodUs(),
+           "a due frame may tear within the previous submission's refresh");
+}
+
 void testBalancedReadinessFloorFollowsLoad()
 {
     // Captures that recorded a readiness floor replay it: the delay is
@@ -2476,6 +2496,21 @@ void testRefreshReferencesAreNotDisplayEvents()
            "an explicit display event matches the retained submission directly");
     prediction.observe(second);
     expect(prediction.measured() == 1, "duplicate display events cannot inflate coverage");
+
+    // A timestamped Gamescope estimate is trace evidence only, including
+    // when replay permits historical refresh references.
+    PresentationPrediction gamescope;
+    auto estimate = second;
+    estimate.submitted = true;
+    estimate.dxgi = false;
+    estimate.timeKind = PresentationTimeKind::DisplayEstimate;
+    gamescope.observe(estimate, false);
+    expect(gamescope.measured() == 0 && gamescope.lead(estimate.observed) == 0,
+           "a Gamescope scanout estimate must never contribute measured presentation");
+    estimate.submitted = false;
+    estimate.timeKind = PresentationTimeKind::DisplayEvent;
+    gamescope.observe(estimate);
+    expect(gamescope.measured() == 1, "a real delayed event must still match its original submission");
 
     const auto session = config(100, 120);
     const auto policy = vrrTimingParametersForSession(session);
@@ -4779,6 +4814,7 @@ int main()
     }
     testWithinToleranceCannotCreateQueuedRecovery();
     testSoftwarePacedTearingAtRefreshCeiling();
+    testDueFrameCanTearBeforeNextRefresh();
     testPresentTiming();
     testSourceRelativeCadenceDetection();
     testNativeScheduledRetimingBounds();

@@ -207,12 +207,13 @@ private:
     bool isStopping() const;
     void waitForSubmissionFloor(const VrrTimingDecision& decision,
                                 FrameTelemetry& telemetry);
-    void recordSubmission(const VrrTimingDecision& decision,
+    void recordSubmission(const PacedFrame& frame,
+                          const VrrTimingDecision& decision,
                           const VrrPresentFeedback& feedback,
                           uint64_t operationStartUs,
                           uint64_t operationEndUs,
                           FrameTelemetry& telemetry);
-    void deferFrame(PacedFrame&& frame);
+    void deferFrame(PacedFrame&& frame, bool presented);
     void noteDrop();
     void publishReceiveDeadline(const PacedFrame& frame,
                                 const VrrTimingDecision& decision);
@@ -237,6 +238,7 @@ private:
     bool m_CanLatchPresentation = false;
     const bool m_NativeSynchronizedPresentation;
     const bool m_NativeScheduledPresentation;
+    const VrrCompositorCadence m_CompositorCadence;
     uint64_t m_LastActualSubmissionUs = 0;
     bool m_WorkerStarted = false;
     std::atomic_bool m_CalibrationInvalidated { false };

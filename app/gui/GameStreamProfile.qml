@@ -2,6 +2,7 @@ import QtQuick 2.9
 import QtQuick.Controls 2.5
 import QtQuick.Layouts 1.3
 import QtQuick.Window 2.2
+import SdlGamepadKeyNavigation 1.0
 import StreamingPreferences 1.0
 import SystemProperties 1.0
 import "ConsoleStyle.js" as Style
@@ -10,7 +11,8 @@ NavigableDialog {
     id: profile
     objectName: "gameStreamProfile"
     title: qsTr("Game stream profile")
-    width: Math.min(Style.px(650, hostWindow), hostWindow ? hostWindow.width - Style.px(32, hostWindow) : 650)
+    width: Math.min(Math.max(720, Style.px(800, hostWindow)),
+                    hostWindow ? hostWindow.width - Style.px(32, hostWindow) : 800)
     height: Math.min(implicitHeight, hostWindow ? hostWindow.height - Style.px(24, hostWindow) : implicitHeight)
     standardButtons: Dialog.Save | Dialog.Cancel
     closePolicy: Popup.CloseOnEscape
@@ -20,9 +22,10 @@ NavigableDialog {
     property string appName
     property var resolutionChoices: []
     property var fpsChoices: []
-    property int fpsLimit: 0
+    property bool belowRefresh: false
     property var bitrateOverride
     property var hdrOverride
+    property bool desktopPreferences: false
     readonly property int effectiveBitrate: bitrateOverride === undefined ? StreamingPreferences.bitrateKbps : bitrateOverride
     readonly property int fieldHeight: Style.px(48, hostWindow)
     readonly property int fieldPadding: Style.px(6, hostWindow)
@@ -35,6 +38,7 @@ NavigableDialog {
         hostUuid = host
         appId = app
         appName = name
+        desktopPreferences = Style.useDesktopSettings(SystemProperties, SdlGamepadKeyNavigation)
 
         var global = StreamingPreferences
         var sizes = [null, Qt.size(1280, 720), Qt.size(1920, 1080), Qt.size(1920, 1200),
@@ -58,32 +62,22 @@ NavigableDialog {
             if (!refresh) break
             refreshRates.push(refresh)
         }
-        fpsLimit = global.enableVrr && global.enableVsync && global.ultraLowLatencyVrr ?
-                       SystemProperties.getUltraLowLatencyVrrFpsLimit() : 0
-        var globalFps = fpsLimit > 0 ? Math.min(global.fps, fpsLimit) : global.fps
+        belowRefresh = global.enableVrr
+        var globalFps = global.fps
         var rates = [0]
         var rateLabels = [qsTr("Global · %1 FPS").arg(globalFps)]
-        global.getFpsChoices(refreshRates, fpsLimit).forEach(function(choice) {
+        global.getFpsChoices(refreshRates, belowRefresh).forEach(function(choice) {
             if (choice.is_custom) return
             rates.push(Number(choice.video_fps))
-            if (choice.kind === "low-latency-vrr") {
-                rateLabels.push(qsTr("%1 FPS (Low-latency VRR)").arg(choice.video_fps))
-            } else {
-                rateLabels.push(qsTr("%1 FPS").arg(choice.video_fps))
-            }
+            rateLabels.push(qsTr("%1 FPS").arg(choice.video_fps))
         })
-        if (fpsLimit > 0 && saved.fps > fpsLimit) {
-            rates.push(saved.fps)
-            rateLabels.push(qsTr("%1 FPS (capped at %2)").arg(saved.fps).arg(fpsLimit))
-        }
         rates.push(0)
         rateLabels.push(qsTr("Custom"))
         fpsChoices = rates
         frameRate.model = rateLabels
         match = saved.fps === undefined ? 0 : rates.indexOf(saved.fps)
         frameRate.currentIndex = match < 0 ? rates.length - 1 : match
-        customRate.text = String(saved.fps === undefined ? globalFps :
-                                    (fpsLimit > 0 ? Math.min(saved.fps, fpsLimit) : saved.fps))
+        customRate.text = String(saved.fps === undefined ? globalFps : saved.fps)
         bitrateOverride = saved.bitrateKbps
         hdrOverride = saved.hdr
         viewport.contentY = 0
@@ -121,15 +115,18 @@ NavigableDialog {
         id: bitrateEditor
         objectName: "gameProfileBitrateEditor"
         parent: profile.parent
+        hostWindow: profile.hostWindow
     }
 
     contentItem: Flickable {
         id: viewport
         objectName: "gameProfileViewport"
         implicitHeight: form.height
+        contentWidth: width
         contentHeight: form.height
         clip: true
         ScrollBar.vertical: ScrollBar {
+            id: scrollBar
             policy: viewport.contentHeight > viewport.height + 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
         }
         Window.onActiveFocusItemChanged: {
@@ -145,7 +142,7 @@ NavigableDialog {
 
         GridLayout {
             id: form
-            width: viewport.width - Style.px(12, profile.hostWindow)
+            width: viewport.width - (scrollBar.policy === ScrollBar.AlwaysOn ? scrollBar.width : 0)
             columns: 2
             rowSpacing: Style.px(8, profile.hostWindow)
             columnSpacing: Style.px(16, profile.hostWindow)
@@ -154,7 +151,12 @@ NavigableDialog {
                 Layout.columnSpan: 2; Layout.fillWidth: true
                 role: "secondary"; text: profile.appName; wrapMode: Text.Wrap
             }
-            ConsoleText { text: qsTr("Resolution"); Layout.alignment: Qt.AlignTop; Layout.topMargin: Style.px(12, profile.hostWindow) }
+            ConsoleText {
+                text: qsTr("Resolution")
+                Layout.alignment: Qt.AlignTop
+                Layout.leftMargin: Style.px(16, profile.hostWindow)
+                Layout.topMargin: Style.px(12, profile.hostWindow)
+            }
             ColumnLayout {
                 Layout.fillWidth: true
                 AutoResizingComboBox {
@@ -186,7 +188,12 @@ NavigableDialog {
                     }
                 }
             }
-            ConsoleText { text: qsTr("Frame rate"); Layout.alignment: Qt.AlignTop; Layout.topMargin: Style.px(12, profile.hostWindow) }
+            ConsoleText {
+                text: qsTr("Frame rate")
+                Layout.alignment: Qt.AlignTop
+                Layout.leftMargin: Style.px(16, profile.hostWindow)
+                Layout.topMargin: Style.px(12, profile.hostWindow)
+            }
             ColumnLayout {
                 Layout.fillWidth: true
                 AutoResizingComboBox {
@@ -203,24 +210,26 @@ NavigableDialog {
                     topPadding: profile.fieldPadding; bottomPadding: profile.fieldPadding
                     visible: profile.customFps; Accessible.name: qsTr("Custom frame rate")
                     inputMethodHints: Qt.ImhDigitsOnly
-                    validator: IntValidator { locale: "C"; bottom: 10; top: profile.fpsLimit >= 10 ? profile.fpsLimit : 9999 }
+                    validator: IntValidator { locale: "C"; bottom: 10; top: 9999 }
                 }
             }
             ConsoleSettingRow {
                 id: bitrateRow
                 objectName: "gameProfileBitrateRow"
+                desktop: profile.desktopPreferences
                 Layout.columnSpan: 2; Layout.fillWidth: true
                 KeyNavigation.backtab: profile.customFps ? customRate : frameRate
                 KeyNavigation.tab: resetBitrate.visible ? resetBitrate : hdr
-                labelItem: ConsoleText { text: qsTr("Video bitrate") }
+                labelItem: ConsoleText {
+                    text: profile.bitrateOverride === undefined ? qsTr("Video bitrate (global)") : qsTr("Video bitrate")
+                }
                 editor: VideoBitrateSlider {
                     id: bitrate
                     objectName: "gameProfileBitrate"
                     value: profile.effectiveBitrate
-                    valueText: profile.bitrateOverride === undefined ?
-                        qsTr("Global · %1 Mbps").arg(profile.effectiveBitrate / 1000) :
-                        qsTr("%1 Mbps").arg(profile.effectiveBitrate / 1000)
+                    valueText: qsTr("%1 Mbps").arg(profile.effectiveBitrate / 1000)
                     function openSettingsEditor(row) { bitrateEditor.openFor(row, bitrate, true) }
+                    onMoved: profile.bitrateOverride = value
                     onSettingsCommitted: function(newValue) { profile.bitrateOverride = newValue }
                 }
                 Keys.onSpacePressed: activateSetting()

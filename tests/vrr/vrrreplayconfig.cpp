@@ -299,7 +299,7 @@ bool validateVrrCurrentPolicy(const VrrTimingParameters& value, QString& error)
     const bool smoothing = value.playoutSmoothingGainPerMille != 0;
     const auto smoothingMode = value.smoothingMode;
     const bool currentSmoothing = (smoothingMode == VrrSmoothingWorkerInterval ||
-        smoothingMode == VrrSmoothingWorkerSourcePhase) ? smoothing && !scheduled :
+        value.usesWorkerSourcePhase()) ? smoothing && !scheduled :
         smoothingMode == VrrSmoothingAbsorb ? smoothing :
         smoothingMode == (!smoothing ? VrrSmoothingOff : scheduled ?
             VrrSmoothingNativeToleranceBounded : VrrSmoothingWorkerPhaseLocked);
@@ -343,11 +343,16 @@ QJsonObject vrrDefaultReplayConfigurationJson()
 
 bool vrrCaptureDefaultsControllerFieldToZero(const QString& name)
 {
-    return name == QStringLiteral("playout_vrr18_interval_feedback") ||
+    return name == QStringLiteral("unlatched_guard_uses_source_slack") ||
+           name == QStringLiteral("bound_unlatched_source_correction") ||
+           name == QStringLiteral("playout_vrr18_interval_feedback") ||
            name == QStringLiteral("playout_interval_release_tau_us") ||
            name == QStringLiteral("playout_interval_taper_hold_us") ||
            name == QStringLiteral("playout_reseed_nominal_target") ||
-           name == QStringLiteral("playout_delay_start_seed_valid");
+           name == QStringLiteral("playout_delay_start_seed_valid") ||
+           // Captures before fixed refresh shared the buffer were VRR or
+           // tearing sessions; their refresh-slot policy is off.
+           name == QStringLiteral("fixed_refresh_slots");
 }
 
 QStringList vrrReplayParameterNames()
@@ -469,6 +474,12 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
             value.looseCadenceWindowUs > value.tightCadenceWindowUs) {
         return fail("parameter floors, ceilings, or hysteresis are inverted");
     }
+    if (value.unlatchedGuardUsesSourceSlack > 1) {
+        return fail("unlatched_guard_uses_source_slack must be 0 or 1");
+    }
+    if (value.boundUnlatchedSourceCorrection > 1) {
+        return fail("bound_unlatched_source_correction must be 0 or 1");
+    }
     if (value.guardDecayFrames == 0 || value.schedulerLearningSamples == 0 ||
             value.readinessLearningSamples == 0 ||
             value.preparationLearningSamples == 0 ||
@@ -504,8 +515,8 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
     if (value.playoutDelayAdaptive > 1) {
         return fail("playout_delay_adaptive must be 0 or 1");
     }
-    if (value.playoutAdaptiveOnly > 1) {
-        return fail("playout_adaptive_only must be 0 or 1");
+    if (value.playoutAdaptiveOnly > 2) {
+        return fail("playout_adaptive_only must be between 0 and 2");
     }
     if (value.nativeSynchronizedPresentation > 1) {
         return fail("native_synchronized_presentation must be 0 or 1");
@@ -601,7 +612,7 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
     }
     if (value.smoothingMode != VrrSmoothingOff &&
         value.smoothingMode != VrrSmoothingWorkerInterval &&
-        value.smoothingMode != VrrSmoothingWorkerSourcePhase &&
+        !value.usesWorkerSourcePhase() &&
         value.smoothingMode != VrrSmoothingWorkerPhaseLocked &&
         value.smoothingMode != VrrSmoothingNativeToleranceBounded &&
         value.smoothingMode != VrrSmoothingAbsorb) {
@@ -639,11 +650,14 @@ bool validateVrrTimingParameters(const VrrTimingParameters& value,
     if (value.normalizedSourceIntrinsicDecodeGpu > 1) {
         return fail("normalized_source_intrinsic_decode_gpu must be 0 or 1");
     }
-    if (value.playoutCeilingPhaseReplacement > 3) {
-        return fail("playout_ceiling_phase_replacement must be in 0..3");
+    if (value.playoutCeilingPhaseReplacement > 4) {
+        return fail("playout_ceiling_phase_replacement must be in 0..4");
     }
     if (value.playoutOffsetSendSpanNormalization > 1) {
         return fail("playout_offset_send_span_normalization must be 0 or 1");
+    }
+    if (value.fixedRefreshSlots > 3) {
+        return fail("fixed_refresh_slots must be in 0..3");
     }
     if (value.preparationInitialSampleExcluded > 2) {
         return fail("preparation_initial_sample_excluded must be in 0..2");

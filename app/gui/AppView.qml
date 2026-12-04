@@ -19,6 +19,7 @@ FocusScope {
     property bool activated: false
     property bool sleepPending: false
     property bool detailsExpanded: false
+    property bool focusPlayAfterQuit: false
     readonly property int currentIndex: activeShelf.currentIndex
     readonly property var currentItem: activeShelf.currentItem
     property bool ready: false
@@ -28,7 +29,7 @@ FocusScope {
     property int recentCount: 0
     function refreshLibraryCount() { libraryCount = appModel.rowCount() }
     function refreshRecentCount() { recentCount = recentModel.rowCount() }
-    readonly property real shelfHeight: Math.max(Style.px(100, Window.window), Math.min(Style.px(196, Window.window),
+    readonly property real shelfHeight: Math.max(Style.px(100, Window.window), Math.min(Style.px(SystemProperties.isGamescopeSession ? 332 : 196, Window.window),
         Math.floor((shelfScroll.height - recentHeading.height - libraryHeading.height - shelfRows.spacing -
                     recentRow.spacing - libraryRow.spacing - (appPage.recentCount ? 0 : recentEmpty.height + recentRow.spacing)) /
                    (appPage.recentCount ? 2 : 1))))
@@ -50,6 +51,13 @@ FocusScope {
     focus: true
 
     function refreshVideoOverrides() { videoOverrides = StreamingPreferences.appVideoOverrides(hostUuid, selectedAppId) }
+
+    function restoreQuitFocus() {
+        if (!focusPlayAfterQuit || !activated || stackView.currentItem !== appPage ||
+                PopupFocus.hasVisibleModal()) return
+        focusPlayAfterQuit = false
+        if (detailsExpanded) playButton.forceActiveFocus()
+    }
 
     function restoreSelection() {
         shelf.restoreSelection()
@@ -88,25 +96,31 @@ FocusScope {
         if (row < 0) return
         var runningId = appModel.getRunningAppId()
         if (runningId !== 0 && runningId !== selectedApp.appid) {
-            quitAppDialog.appName = appModel.getRunningAppName()
-            quitAppDialog.segueToStream = true
-            quitAppDialog.nextAppName = selectedApp.name
-            quitAppDialog.nextAppId = selectedApp.appid
-            quitAppDialog.open()
+            quitAppDialog.openFor(runningId, selectedApp.appid)
             return
         }
+        showStream(row, runningId === selectedAppId, false)
+    }
+    function showStream(row, resume, replaceQuit) {
         var session = appModel.createSessionForApp(row)
-        if (!session) return
+        if (!session) return false
+        var app = appModel.get(row)
         var component = Qt.createComponent("StreamSegue.qml")
-        stackView.push(component.createObject(stackView, {
-            "appName": selectedApp.name, "artwork": selectedApp.boxart,
-            "session": session, "isResume": runningId === selectedApp.appid
-        }))
+        var showArtwork = !replaceQuit || window.largeGameActionLayout
+        var stream = component.createObject(stackView, {
+            "appName": app.name,
+            "artwork": showArtwork ? app.boxart : "",
+            "artworkModel": showArtwork ? appModel : null,
+            "appId": app.appid,
+            "session": session, "isResume": resume
+        })
+        if (replaceQuit) stackView.replace(stream)
+        else stackView.push(stream)
+        return true
     }
     function quitSelected() {
-        quitAppDialog.appName = appModel.getRunningAppName()
-        quitAppDialog.segueToStream = false
-        quitAppDialog.open()
+        if (selectedAppId && appModel.getRunningAppId() === selectedAppId)
+            quitAppDialog.openFor(selectedAppId, 0)
     }
     Component.onCompleted: {
         appModel.initialize(ComputerManager, computerIndex, showHiddenGames)
@@ -125,6 +139,7 @@ FocusScope {
         activated = true
         if (!PopupFocus.hasVisibleModal()) SdlGamepadKeyNavigation.setUiNavMode(false)
         restoreSelection()
+        if (focusPlayAfterQuit) Qt.callLater(restoreQuitFocus)
         if (!showGames && !showHiddenGames) {
             showGames = true
             var direct = appModel.getDirectLaunchAppIndex()
@@ -386,9 +401,7 @@ FocusScope {
                 readonly property var overrides: appPage.videoOverrides
                 readonly property size resolution: overrides.resolution || Qt.size(StreamingPreferences.width, StreamingPreferences.height)
                 readonly property int requestedFps: overrides.fps === undefined ? StreamingPreferences.fps : overrides.fps
-                readonly property int fpsLimit: StreamingPreferences.enableVrr && StreamingPreferences.enableVsync &&
-                                                StreamingPreferences.ultraLowLatencyVrr ? SystemProperties.getUltraLowLatencyVrrFpsLimit() : 0
-                readonly property int fps: fpsLimit > 0 ? Math.min(requestedFps, fpsLimit) : requestedFps
+                readonly property int fps: requestedFps
                 readonly property int bitrate: overrides.bitrateKbps === undefined ? StreamingPreferences.bitrateKbps : overrides.bitrateKbps
                 readonly property bool hdr: overrides.hdr === undefined ? StreamingPreferences.enableHdr : overrides.hdr
                 ConsoleText { role: "secondary"; text: qsTr("Resolution") }
@@ -406,6 +419,7 @@ FocusScope {
     }
     GameStreamProfile {
         id: streamProfile
+        hostWindow: appPage.Window.window
         onClosed: if (appPage.activated && appPage.detailsExpanded) streamProfileButton.forceActiveFocus()
     }
     Column {
@@ -423,36 +437,51 @@ FocusScope {
     }
     NavigableMessageDialog {
         id: quitAppDialog
+        objectName: "quitRunningGameDialog"
         acceptText: qsTr("Quit game")
         rejectText: qsTr("Keep playing")
         property string appName : ""
-        property bool segueToStream : false
-        property string nextAppName: ""
+        property int runningAppId: 0
         property int nextAppId: 0
+        function openFor(runningId, nextId) {
+            runningAppId = runningId
+            nextAppId = nextId
+            appName = appModel.getRunningAppName()
+            open()
+        }
         text:qsTr("Are you sure you want to quit %1? Any unsaved progress will be lost.").arg(appName)
         standardButtons: Dialog.Yes | Dialog.No
         initialFocusButton: Dialog.No
 
         function quitApp() {
-            var component = Qt.createComponent("QuitSegue.qml")
-            var params = {"appName": appName, "quitRunningAppFn": function() { appModel.quitRunningApp() }}
-            if (segueToStream) {
-                // Store the session and app name if we're going to stream after
-                // successfully quitting the old app.
-                params.nextAppName = nextAppName
-                var nextIndex = appModel.indexOfApp(nextAppId)
-                if (nextIndex < 0) return
-                params.nextSession = appModel.createSessionForApp(nextIndex)
-            }
-            else {
-                params.nextAppName = null
-                params.nextSession = null
+            var runningId = runningAppId
+            var nextId = nextAppId
+            runningAppId = nextAppId = 0
+            if (!runningId || runningId !== appModel.getRunningAppId() ||
+                    (nextId && appModel.indexOfApp(nextId) < 0)) return
+            var running = appModel.get(appModel.indexOfApp(runningId))
+            var params = {"appName": appName, "artwork": running.boxart || "",
+                          "artworkModel": appModel, "appId": runningId,
+                          "quitRunningAppFn": function() {
+                              if (appModel.getRunningAppId() !== runningId) return false
+                              appModel.quitRunningApp()
+                              return true
+                          }}
+            if (nextId) {
+                params.startNextApp = function() {
+                    var row = appModel.indexOfApp(nextId)
+                    return row >= 0 && appPage.showStream(row, false, true)
+                }
             }
 
-            stackView.push(component.createObject(stackView, params))
+            appPage.focusPlayAfterQuit = appPage.detailsExpanded
+            stackView.push(Qt.resolvedUrl("QuitSegue.qml"), params)
         }
 
         onAccepted: quitApp()
+        // With reduced motion the host can finish before the confirmation fades.
+        onClosed: Qt.callLater(appPage.restoreQuitFocus)
+        onRejected: { runningAppId = nextAppId = 0 }
     }
 
     NavigableMessageDialog {

@@ -11,6 +11,8 @@
 #include "inputbuffer.h"
 #include "phasetrajectory.h"
 #include "receivedeadline.h"
+#include "rollingquantile.h"
+#include "refreshslots.h"
 
 #include <cstddef>
 #include <algorithm>
@@ -197,6 +199,7 @@
     X(uint64_t, maximum_render_wake_lead_us, maximumRenderWakeLeadUs, 2000) \
     X(uint64_t, maximum_target_wake_lead_us, maximumTargetWakeLeadUs, 500) \
     X(uint64_t, minimum_guard_us, minimumGuardUs, 100) \
+    X(uint64_t, unlatched_guard_uses_source_slack, unlatchedGuardUsesSourceSlack, 0) \
     X(uint64_t, latch_enter_headroom_us, latchedPresentationHeadroomUs, 225) \
     X(uint64_t, latch_exit_headroom_us, latchedPresentationExitHeadroomUs, 400) \
     X(size_t, cadence_stability_latch_frames, cadenceStabilityLatchFrames, 64) \
@@ -246,6 +249,7 @@
     X(uint64_t, playout_delay_decrease_slew_us, playoutDelayDecreaseSlewUs, 0) \
     X(uint64_t, playout_epoch_confirm_us, playoutEpochConfirmUs, 0) \
     X(uint64_t, playout_smoothing_readiness_bound, playoutSmoothingReadinessBound, 0) \
+    X(uint64_t, bound_unlatched_source_correction, boundUnlatchedSourceCorrection, 0) \
     /* Native future deadlines use the logical display clock, not CPU enqueue. */ \
     X(uint64_t, native_scheduled_presentation, nativeScheduledPresentation, 0) \
     /* Worker-paced smoothing uses its own bounded retiming law, not T/second. */ \
@@ -255,7 +259,13 @@
     /* Recorded display-ceiling recovery behavior. */ \
     X(uint64_t, playout_ceiling_phase_replacement, playoutCeilingPhaseReplacement, 0) \
     /* Normalize short paced sends only for offset learning. */ \
-    X(uint64_t, playout_offset_send_span_normalization, playoutOffsetSendSpanNormalization, 0)
+    X(uint64_t, playout_offset_send_span_normalization, playoutOffsetSendSpanNormalization, 0) \
+    /* Fixed refresh shows a frame on the first refresh whose cutoff it made. */ \
+    /* 1: the worker keeps one frame per refresh and whole refreshes of lead */ \
+    /* (Frame Pacing, RefreshSlots); 3: the worker submits each frame when */ \
+    /* ready; 2: a compositor or native scheduler paces the frames. Each mode */ \
+    /* scores on the refresh grid. Zero: VRR and tearing. */ \
+    X(uint64_t, fixed_refresh_slots, fixedRefreshSlots, 0)
 
 // Current smoothing modes. Numeric values are serialized, not revision selectors.
 enum VrrSmoothingMode : uint64_t {
@@ -265,6 +275,7 @@ enum VrrSmoothingMode : uint64_t {
     VrrSmoothingAbsorb = 7,
     VrrSmoothingWorkerInterval = 8,
     VrrSmoothingWorkerSourcePhase = 9,
+    VrrSmoothingWorkerCeilingBounded = 10,
 };
 
 // Every value that changes VRR policy remains replaceable by replay without
@@ -274,6 +285,18 @@ struct VrrTimingParameters {
     type memberName = defaultValue;
     VRR_TIMING_PARAMETER_FIELDS(VRR_DECLARE_TIMING_PARAMETER)
 #undef VRR_DECLARE_TIMING_PARAMETER
+
+    // Revision 1 retained a full refresh of spacing for the historical tearing
+    // experiment. Revision 2 submits at the buffered source deadline.
+    // A worker-paced fixed refresh plan owns spacing on the refresh grid, not
+    // on the previous CPU submission.
+    bool fixedRefreshWorkerPaced() const { return fixedRefreshSlots == 1 || fixedRefreshSlots == 3; }
+    bool enforceScanoutSpacing() const { return playoutAdaptiveOnly < 2 && !fixedRefreshWorkerPaced(); }
+
+    bool usesWorkerSourcePhase() const
+    {
+        return smoothingMode == VrrSmoothingWorkerSourcePhase || smoothingMode == VrrSmoothingWorkerCeilingBounded;
+    }
 
     bool nativeScheduledAbsorb() const
     {
@@ -486,9 +509,11 @@ public:
     uint64_t estimatedCadenceHitches() const { return m_EstimatedCadenceHitches; }
     uint64_t nativeCadenceHitches() const { return m_NativeCadenceHitches; }
     Vrr13::SmoothnessFeedback::Sample smoothnessSample(const VrrTimingDecision& decision) const;
+    Vrr13::RefreshSlots::Stats refreshSlotStats() const { return m_RefreshSlots.stats(); }
     Vrr13::IntervalBuffer::Stats intervalStats() const {
         auto stats = m_IntervalBuffer.stats();
         stats.inputPercentileEnabled = m_Parameters.playoutInputPercentileEnabled != 0;
+        stats.refreshQuantized = m_Parameters.fixedRefreshSlots != 0 && m_RefreshSlots.gridValid();
         if (stats.inputPercentileEnabled) {
             stats.inputPercentile = m_InputBuffer.stats();
             // Report the session's trailing actual outcomes across
@@ -642,6 +667,8 @@ private:
         bool intervalInputOnTime = false;
         bool intervalValid = false;
         bool trajectoryValid = false;
+        // Source interval of a continuous cadence, for refresh-quantized scoring.
+        uint64_t fixedRefreshSourceIntervalUs = 0;
     };
 
     struct CadenceObservation {
@@ -733,6 +760,8 @@ private:
                                  uint64_t frameDelta) const;
     bool acceptSourcePeriodQ16(uint64_t periodUsQ16);
     void anchorSourceTime(uint64_t sourceTimeUs);
+    void noteFixedRefreshPresentation(const Vrr13::PresentationObservation& observation);
+    void configureRefreshSlots();
     void updateLearnedBudgets();
     void updateReadinessModel();
     void applyReadinessBudget(bool acquireReserve,
@@ -749,6 +778,7 @@ private:
     uint64_t renderLeadFloorUs() const;
     uint64_t renderLeadCeilingUs() const;
     uint64_t readinessCeilingUs() const;
+    void updateUnlatchedGuard(const CadenceObservation& cadence);
     uint64_t guardCeilingUs() const;
     uint64_t latchedPresentationHeadroomUs() const;
     bool rateProtectedPresentation() const;
@@ -769,6 +799,8 @@ private:
     uint64_t m_ConfiguredStreamPeriodUs = 0;
     uint64_t m_ConfiguredStreamPeriodQ16 = 0;
     uint64_t m_DisplayPeriodUs = 0;
+    uint64_t m_ConfiguredBaseGuardUs = 0;
+    uint64_t m_UnlatchedGuardDebtUs = 0;
     uint64_t m_BaseGuardUs = 0;
     uint64_t m_GuardUs = 0;
 
@@ -855,6 +887,16 @@ private:
     Vrr13::WorkloadEpisode m_WorkloadEpisode;
     Vrr13::ReadinessPrediction m_ReadinessPrediction;
     Vrr13::IntervalBuffer m_IntervalBuffer;
+    // Fixed-refresh grid, refresh plan and whole-refresh lead.
+    Vrr13::RefreshSlots m_RefreshSlots;
+    // Cumulative source cadence on the refresh grid for interval scoring.
+    uint64_t m_FixedRefreshIntendedUs = 0;
+    bool m_FixedRefreshIntendedValid = false;
+    // Recent submissions, matched to their display reports by identity.
+    struct FixedRefreshSubmission { uint64_t id = 0, submissionUs = 0, displayUs = 0; };
+    std::array<FixedRefreshSubmission, 16> m_FixedRefreshSubmissions {};
+    size_t m_FixedRefreshSubmissionNext = 0;
+    uint64_t m_FixedRefreshLastDisplayUs = 0, m_FixedRefreshLastDisplayId = 0;
     Vrr13::InputGoalBuffer m_InputBuffer;
     // VRR headroom last applied to the input buffer; rescaled on rate change.
     uint64_t m_InputHeadroomUs = 0;
@@ -939,15 +981,15 @@ private:
 
     std::deque<CadenceSample> m_CadenceSamples;
     std::deque<CadenceSample> m_RateCandidateSamples;
-    std::deque<int64_t> m_ReadyOffsets;
+    Vrr13::BoundedTimingSamples<int64_t> m_ReadyOffsets;
     // playoutReadinessFloorPerMille: (submission, ready offset) window.
     std::deque<std::pair<uint64_t, int64_t>> m_ReadinessFloorSamples;
     uint64_t m_ReadinessFloorUs = 0;
     uint64_t m_ReadinessFloorUpdatedUs = 0;
-    std::deque<uint64_t> m_PreparationDurations;
+    Vrr13::BoundedTimingSamples<uint64_t> m_PreparationDurations;
     bool m_PreparationInitialSampleSeen = false;
-    std::deque<uint64_t> m_RenderSchedulerDelays;
-    std::deque<uint64_t> m_TargetSchedulerDelays;
+    Vrr13::BoundedTimingSamples<uint64_t> m_RenderSchedulerDelays;
+    Vrr13::BoundedTimingSamples<uint64_t> m_TargetSchedulerDelays;
 
     PendingFrame m_Pending;
 };

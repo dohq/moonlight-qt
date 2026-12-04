@@ -29,6 +29,20 @@ python3 ../../tests/vrr/check_fresh_trace_schema.py ./vrrreplay fresh.vrrtrace
 Use the actual paths to the worker and replay binaries in your build tree.
 The fixture is synthetic and does not establish live smoothness or scanout.
 
+The Linux Deck overlay fixture links the production release formatter and
+injects a capture clock. Run it from the qmake release build's `app`
+directory after building Moonlight:
+
+```sh
+tests_vrr=/absolute/path/to/moonlight-qt/tests/vrr
+make -f Makefile.Release -f "$tests_vrr/endtoend-overlay-test.mk" \
+  DEFAULT_TIMING_TEST_DIRECTORY="$tests_vrr" endtoend-overlay-test
+./endtoend-overlay-test
+```
+
+It checks the final row in compact and detailed stats, including the three
+endpoints, opt-out, and temporarily unavailable data.
+
 `tst_phasetrajectory` covers the policy-1 decode-buffer feedback regression:
 late blocking/nonblocking completion checks, cold and warm GPU estimates,
 retained startup protection, prompt real GPU stalls, actual readiness floors,
@@ -65,9 +79,14 @@ use the binary from the full test build. Run `vrrbuffersim --help` for the
 available settings. Running the binary directly skips the build check.
 The default suite checks named Balanced workloads and the simulator's accounting,
 repeatability, queue feedback and fixed-buffer reference. The stress tier adds
-a 30-minute run and a repeatable matrix from 30 to 240 FPS. CPU wall time is
-reported for each simulation. Use `--budget-ms 5000` for the fast-suite
-performance check on an optimized build.
+a 30-minute run and a repeatable matrix from 30 to 240 FPS. Wall time is reported for each simulation and process CPU time for the suite.
+Use `--budget-ms 5000` to check whole-suite wall time on an optimized local
+build. Hosted Windows applies the five-second CPU budget to the primary
+simulations together and to each complete workload, including its reference
+runs and assertions. This bounds the simulator's common path and each workload
+without tying the common-path budget to the number of fixed-buffer references.
+The report records total CPU time as well, and a two-minute step timeout
+bounds the whole hosted run.
 
 The sustained-jitter gate also checks a 99.90% target after 75 virtual
 seconds of clean input. It bounds time below goal, reserve cost against fixed
@@ -277,6 +296,20 @@ completion maps and sizes the same however late the worker collects the
 frame, and `tst_vrrpacingworker` that it reaches the controller and the
 `decode_completion_exact` trace column.
 
+## Fixed-refresh contracts
+
+`tst_fixedrefresh` drives the production controller through a fixed-refresh
+compositor model: a cutoff before each refresh, mailbox (newest wins) or FIFO
+(oldest first) latching, and presentation reports fed back by present ID as
+the Vulkan presenter does. It compares refresh slots (Frame Pacing on and off)
+with the unified buffer that ran fixed refresh before them, over eight display
+phases, three profiles and clean, handoff-jitter, delivery-jitter, late,
+bunched, slow-preparation and source-drift inputs. A disturbance is a shown
+interval that differs from the source interval rounded to refreshes, or a
+dropped frame. Contracts: Frame Pacing never spends latency without removing
+disturbances, stays within the profile's allowance, and absorbed timing costs
+neither score nor a refresh. It also checks grid learning from refresh reports.
+
 ## Capture and exact replay
 
 The worker writes schema-6 captures as compressed `.vrrtrace` files or CSV.
@@ -340,7 +373,9 @@ the current production policy from the capture's settings and presenter. The
 recorded baseline retains its captured current parameters. Revision-specific
 historical policies and schema-1 configs are unsupported. `smoothing_mode`
 selects off (0), recorded worker phase-locked (2), native tolerance-bounded (4),
-Absorb (7), recorded worker interval smoothing (8), or worker source-phase smoothing (9).
+Absorb (7), recorded worker interval smoothing (8), recorded worker source-phase
+smoothing (9), or worker source-phase smoothing with bounded retiming at the
+display ceiling (10).
 The production and interval policy baseline targets preserve 54 deterministic
 pre-cleanup output fingerprints each. List available fields
 with `vrrreplay --list-parameters`; `tests/vrr/replay-scenarios.example.json`

@@ -68,13 +68,31 @@ public:
     virtual bool initialize(PDECODER_PARAMETERS params) override;
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) override;
     virtual void renderFrame(AVFrame* frame) override;
+    void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver& observer) override;
+    bool synchronizesBufferedPresentation(bool) const override {
+        return m_VkPresentMode == VK_PRESENT_MODE_FIFO_KHR || m_VkPresentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+    }
     virtual IVrrFramePresenter* getVrrFramePresenter() override;
     virtual VrrFallbackReason checkSupport() const override;
     virtual bool canLatchAdaptivePresent() const override;
+    bool probeNativePresentation(bool allowTearing, bool) override;
     bool supportsUltraLowLatencyVrr() const override { return m_UltraLowLatencyVrr; }
 #ifdef Q_OS_LINUX
     static bool supportsUltraLowLatencyOnWindow(SDL_Window* window, int refreshHz, bool hdr);
 #endif
+    // A VRR display is synchronized only by a native scheduler. On fixed
+    // refresh every latching swapchain mode waits for a refresh.
+    bool alwaysSynchronizesAdaptivePresent() const override {
+        return m_VrrDisplay ? supportsScheduledPresentation() : canLatchAdaptivePresent();
+    }
+    bool supportsScheduledPresentation() const override;
+    VrrCompositorCadence compositorCadence() const override;
+    bool waitForFrameAdmission() override;
+    void collectCaptureEstimate(VrrPresentFeedback& feedback) override;
+    bool canPrepareBeforeFrameAdmission() const override;
+    bool keepsNewestQueuedFrame() const override {
+        return m_VrrDisplay ? supportsScheduledPresentation() : canLatchAdaptivePresent();
+    }
     virtual uint64_t waitForDecode(AVFrame* frame) override;
     std::shared_ptr<VrrPreparedFrame> queueFramePreparation(AVFrame*, uint64_t) override;
     VrrPrepareResult activatePreparedFrame(const std::shared_ptr<VrrPreparedFrame>&,
@@ -107,6 +125,10 @@ public:
 #endif
 
 private:
+#ifdef HAS_WAYLAND
+    void pollWaylandPresentation(VrrPresentFeedback& feedback);
+    std::atomic<bool> m_CaptureOutputChanged{false};
+#endif
     static void lockQueue(AVHWDeviceContext *dev_ctx, uint32_t queue_family, uint32_t index);
     static void unlockQueue(AVHWDeviceContext *dev_ctx, uint32_t queue_family, uint32_t index);
     static void overlayUploadComplete(void* opaque);
@@ -123,8 +145,10 @@ private:
     void selectLegacyPresentMode(PDECODER_PARAMETERS params);
     bool acquirePendingSwapchainFrame(const char* earlyRenderFailureMessage);
     bool acquireVrrSwapchainFrame();
+    bool waitForScheduledPresentSlot();
+    void recoverFromScheduledPresentationFailure(const char* reason);
     bool submitPendingSwapchainFrame();
-    bool submitSwapchainFrame();
+    bool submitSwapchainFrame(uint64_t* submissionUs = nullptr);
     void finishVrrRenderTiming();
     bool cancelVrrFrame();
     bool waitForVrrGpuReady(VrrPresentFeedback& feedback);
@@ -214,6 +238,10 @@ private:
     // the target. A held swapchain image keeps its buffer on the GPU's
     // residency list, so the next decode can delay its flip.
     bool m_DeferredAcquireEnabled = false;
+    bool m_WaylandFullRefreshPresent = false;
+    uint64_t m_GamescopeRefreshPeriodUs = 0;
+    bool m_PrepareDuringGamescopePresent = false;
+    uint64_t m_LastGamescopeRetirementUs = 0;
     bool m_DeferredTemplateValid = false;
     pl_swapchain_frame m_DeferredTemplate = {};
     pl_tex_params m_DeferredTextureParams = {};
@@ -240,6 +268,9 @@ private:
     // touches the non-atomic fields after initialization. Window callbacks on
     // the main thread only mark the atomic resize flag; the worker then safely
     // abandons a prepared image before resizing the swapchain.
+    bool m_AllowTearing = false;
+    // The session presents to a variable-refresh display (VRR setting with V-Sync).
+    bool m_VrrDisplay = false;
     bool m_VrrRequested = false;
     bool m_UltraLowLatencyVrr = false;
     bool m_VrrSuspended = false;
@@ -281,7 +312,7 @@ private:
     uint64_t m_PresentationId = 0;
     bool m_LoggedPresentationFeedback = false;
 #ifdef Q_OS_LINUX
-    std::unique_ptr<VulkanTiming> m_GamescopeTiming;
+    std::unique_ptr<VulkanTiming> m_VulkanTiming;
 #endif
 #ifdef HAS_WAYLAND
     std::unique_ptr<Vrr13::WaylandFeedback> m_PresentationFeedback;

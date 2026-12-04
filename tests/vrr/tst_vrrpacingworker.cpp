@@ -1486,6 +1486,179 @@ void testGapRefreshOnFrameStart()
            "repeated notices and late teardown callbacks do not add or drop content");
 }
 
+void testCompositorAdmissionKeepsDecodedFrameReplaceable()
+{
+    resetFakeClock();
+    class Backend : public NativeScheduledPresenter {
+    public:
+        std::atomic_bool slotOpen { true };
+        std::atomic_bool waitingForSlot { false };
+
+        VrrCompositorCadence compositorCadence() const override { return VrrCompositorCadence::GamescopeFifo; }
+        bool keepsNewestQueuedFrame() const override { return true; }
+        bool waitForFrameAdmission() override
+        {
+            if (slotOpen.load()) return true;
+            waitingForSlot.store(true);
+            SDL_Delay(1);
+            return false;
+        }
+        VrrPresentFeedback presentAdaptive(const VrrPresentRequest& request) override
+        {
+            slotOpen.store(false);
+            return NativeScheduledPresenter::presentAdaptive(request);
+        }
+    } backend;
+    PacerTelemetry telemetry;
+    std::array<TrackedFrameLifetime, 3> lifetimes;
+    {
+        VrrPacingWorker worker(&backend, enabledConfig(), &telemetry);
+        expect(worker.start(), "compositor-paced worker must start");
+        worker.submit(frame(1, lifetimes[0]));
+        expect(backend.waitForPresentCount(1), "first frame must take the open slot");
+        expect(waitFor([&] { return backend.waitingForSlot.load(); }),
+               "worker must wait for admission before picking another frame");
+        worker.submit(frame(2, lifetimes[1]));
+        worker.submit(frame(3, lifetimes[2]));
+        expect(lifetimes[1].releases.load() == 1,
+               "newer decoder output must replace the frame waiting for admission");
+        backend.slotOpen.store(true);
+        expect(backend.waitForPresentCount(2), "opening the slot must resume playback");
+    }
+    expect(backend.presentedFrames() == std::vector<int>({1, 3}),
+           "compositor should receive only the latest decoder output at admission");
+    for (const auto& lifetime : lifetimes)
+        expect(lifetime.releases.load() == 1, "worker must release each decoded frame exactly once");
+}
+
+void testSoftwareSmoothingFollowsNativeCadenceOwnership()
+{
+    class Backend : public NativeScheduledPresenter {
+    public:
+        VrrCompositorCadence cadence = VrrCompositorCadence::Disabled;
+
+        VrrCompositorCadence compositorCadence() const override { return cadence; }
+    };
+    // A VRR display keeps its smoothing whatever paces the commits, as it did
+    // before fixed refresh shared the buffer. Fixed refresh never retimes:
+    // the compositor owns cadence and scoring is refresh-quantized.
+    struct Case {
+        VrrCompositorCadence cadence;
+        bool fixedRefresh;
+        uint64_t expectedSmoothing;
+        uint64_t expectedSlots;
+    };
+    for (const Case& test : {Case{VrrCompositorCadence::WaylandFrameCallback, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::GamescopeFifo, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::Disabled, false, VrrSmoothingNativeToleranceBounded, 0},
+                             Case{VrrCompositorCadence::WaylandFrameCallback, true, VrrSmoothingOff, 2},
+                             Case{VrrCompositorCadence::GamescopeFifo, true, VrrSmoothingOff, 2}}) {
+        resetFakeClock();
+        QTemporaryDir directory;
+        expect(directory.isValid(), "cadence ownership fixture must create a trace directory");
+        const auto path = directory.filePath("cadence-ownership.vrrtrace");
+        const auto previousTrace = qgetenv("MOONLIGHT_VRR_TRACE");
+        qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(path));
+        Backend backend;
+        backend.cadence = test.cadence;
+        auto config = enabledConfig();
+        config.streamRateHz = 120;
+        config.smoothFrameTiming = true;
+        config.fixedRefresh = test.fixedRefresh;
+        PacerTelemetry telemetry;
+        TrackedFrameLifetime lifetime;
+        {
+            VrrPacingWorker worker(&backend, config, &telemetry);
+            expect(worker.start(), "cadence ownership fixture must start");
+            worker.submit(frame(1, lifetime));
+            expect(backend.waitForPresentCount(1), "cadence ownership fixture must present");
+        }
+        qputenv("MOONLIGHT_VRR_TRACE", previousTrace);
+        const auto lines = readExpandedTrace(path).split('\n');
+        const auto index = lines.value(0).split(',').indexOf("param_smoothing_mode");
+        bool valid = false;
+        const auto recorded = lines.value(1).split(',').value(index).toULongLong(&valid);
+        expect(valid && recorded == test.expectedSmoothing,
+            "only fixed refresh should suppress software smoothing, whatever paces the commits");
+        const auto slotsIndex = lines.value(0).split(',').indexOf("param_fixed_refresh_slots");
+        const auto refreshSlots = lines.value(1).split(',').value(slotsIndex).toULongLong(&valid);
+        expect(slotsIndex >= 0 && valid && refreshSlots == test.expectedSlots,
+            "a natively scheduled fixed-refresh presenter scores on refresh slots without a worker plan");
+    }
+}
+
+void testGamescopePacesEarlySubmissions(int streamRateHz)
+{
+    class Backend : public NativeScheduledPresenter {
+    public:
+        VrrCompositorCadence compositorCadence() const override { return VrrCompositorCadence::GamescopeFifo; }
+        VrrPresentFeedback presentAdaptive(const VrrPresentRequest&) override
+        {
+            // Gamescope accepts these frames for its next repaint.
+            return NativeScheduledPresenter::presentAdaptive({});
+        }
+    } backend;
+    resetFakeClock();
+    g_SteppedTestClockUs.store(1000000);
+    QTemporaryDir directory;
+    const QString path = directory.filePath("gamescope.vrrtrace");
+    const QByteArray priorTrace = qgetenv("MOONLIGHT_VRR_TRACE");
+    const QByteArray priorDeep = qgetenv("MOONLIGHT_VRR_DEEP_TRACE");
+    qputenv("MOONLIGHT_VRR_TRACE", QFile::encodeName(path));
+    qputenv("MOONLIGHT_VRR_DEEP_TRACE", "1");
+    PacerTelemetry telemetry;
+    std::array<TrackedFrameLifetime, 12> lifetimes;
+    auto config = enabledConfig();
+    config.streamRateHz = streamRateHz;
+    {
+        VrrPacingWorker worker(&backend, config, &telemetry);
+        expect(worker.start(), "Gamescope timing worker must start");
+        unsigned ticks = 0;
+        for (unsigned i = 0; i < lifetimes.size(); ++i) {
+            // Alternate delivery jitter while the source drops to 60 FPS.
+            if (i) ticks += i < 5 ? 90000 / streamRateHz : 1500;
+            const auto arrival = 1000000 + ticks * 100 / 9 + (i % 2 == 0 ? 3500 : 0);
+            g_SteppedTestClockUs.store(std::max<uint64_t>(g_SteppedTestClockUs.load(), arrival));
+            worker.submit(makeTrackedPacedFrame(i + 1, ticks, LiGetMicroseconds(), lifetimes[i]));
+            expect(waitFor([&] { return telemetryStats(telemetry).vrrPresentedFrames == i + 1; }),
+                   "Gamescope must submit each input before receiving the next one");
+        }
+    }
+    g_SteppedTestClockUs.store(0);
+    qputenv("MOONLIGHT_VRR_TRACE", priorTrace);
+    qputenv("MOONLIGHT_VRR_DEEP_TRACE", priorDeep);
+    const auto lines = readExpandedTrace(path).split('\n');
+    const auto columns = lines.value(0).split(',');
+    uint64_t previousEntry = 0, previousEnqueue = 0;
+    unsigned rows = 0, held = 0, heldBeyondRefresh = 0;
+    for (const auto& line : lines.mid(1)) {
+        const auto fields = line.split(',');
+        if (fields.size() != columns.size()) continue;
+        const auto value = [&](const char* key) { return fields.value(columns.indexOf(key)).toULongLong(); };
+        const uint64_t entry = value("target_wait_initial_us");
+        const uint64_t end = value("target_wait_final_us");
+        if (entry) {
+            const uint64_t deadline = value("original_target_us") - (previousEnqueue - previousEntry);
+            // The fixture advances 100 us per clock read.
+            expect(end >= deadline && end <= std::max(deadline, entry) + 200,
+                   "Gamescope wait must honor the controller's buffered source deadline");
+            held += end > entry;
+            heldBeyondRefresh += value("playout_delay_us") > 0 && end > entry &&
+                deadline > previousEntry + value("display_period_us");
+        }
+        else if (rows == 0) {
+            expect(end == 0, "the first compositor frame has no submission phase to preserve");
+        }
+        expect(end <= value("present_start_us") && value("native_target_us") == 0,
+               "Gamescope pacing must precede the actual untargeted FIFO submit");
+        previousEntry = value("present_start_us");
+        previousEnqueue = value("submission_boundary_us");
+        ++rows;
+    }
+    expect(rows == lifetimes.size() && held > 0 && heldBeyondRefresh > 0,
+           "Gamescope must apply buffer even after the preceding frame's next refresh");
+}
+
 void testNativeScheduledEnqueueCadenceAndLifecycle()
 {
     for (const char* variant : {"accepted", "late", "failed", "absorb"}) {
@@ -3625,7 +3798,7 @@ void testReconnectPreservesCompletedTraces()
     qputenv("MOONLIGHT_VRR_TRACE", "");
 }
 
-void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
+void testDeepTraceRequestsNativeObservationsWithoutChangingMode(bool cacheStartupReserve)
 {
     resetFakeClock();
     QTemporaryDir traceDirectory;
@@ -3648,6 +3821,7 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
     cachedConfig.timingOptions = {750, 9725, 30, 1500};
     cachedConfig.calibrationPath = traceDirectory.filePath("profile.json").toStdString();
     cachedConfig.calibrationKey = "replay-test";
+    cachedConfig.cacheStartupReserve = cacheStartupReserve;
     Vrr13::Reserve cachedHistory(20);
     for (int i = 0; i < 256; ++i)
         cachedHistory.observe(4000000, 8000000, Vrr13::Reserve::Second + int64_t(i) * 16667000);
@@ -3687,9 +3861,11 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
     const QList<QByteArray> columns = header.split(',');
     const QList<QByteArray> fields = row.split(',');
     expect(columns.size() == fields.size(), "diagnostic columns must align with every value");
-    expect(fields.value(columns.indexOf("param_playout_delay_start_seed_valid")) == "1" &&
-           fields.value(columns.indexOf("param_playout_delay_start_seed_us")).toULongLong() == startupSeedUs,
-           "trace must retain the loaded warm startup seed used by the controller");
+    expect(fields.value(columns.indexOf("param_playout_delay_start_seed_valid")) ==
+               (cacheStartupReserve ? "1" : "0") &&
+           fields.value(columns.indexOf("param_playout_delay_start_seed_us")).toULongLong() ==
+               (cacheStartupReserve ? startupSeedUs : 0),
+           "the controller must use the saved startup reserve only when caching is enabled");
     expect(columns.contains("lost_packets") && fields.value(columns.indexOf("lost_packets")) == "12",
            "trace must preserve packet loss so replay can reproduce buffer eligibility");
     expect(columns.contains("decoder_output_us") &&
@@ -3721,7 +3897,7 @@ void testDeepTraceRequestsNativeObservationsWithoutChangingMode()
            "captured calibration must restore prior history without inventing fresh successes");
     expect(fields.value(columns.indexOf("param_playout_prediction_only")) == "1" &&
                !columns.contains("param_playout_responsive_buffer") &&
-               fields.value(columns.indexOf("param_smoothing_mode")).toULongLong() == VrrSmoothingWorkerSourcePhase &&
+               fields.value(columns.indexOf("param_smoothing_mode")).toULongLong() == VrrSmoothingWorkerCeilingBounded &&
                fields.value(columns.indexOf("param_playout_smoothing_own_movement")) == "1" &&
                fields.value(columns.indexOf("param_playout_native_hitch_adaptation")) == "0",
            "capture must identify production interval-quality adaptation for exact replay");
@@ -4582,6 +4758,12 @@ int main()
     runNamed("testShortAndAlreadyCompleteDecodeReadiness()", [&] { testShortAndAlreadyCompleteDecodeReadiness(); });
     runNamed("testTimestampedDecodeCompletion()", [&] { testTimestampedDecodeCompletion(); });
     runNamed("testNativeScheduledEnqueueCadenceAndLifecycle()", [&] { testNativeScheduledEnqueueCadenceAndLifecycle(); });
+    runNamed("testGamescopePacesEarlySubmissions(120)", [] { testGamescopePacesEarlySubmissions(120); });
+    runNamed("testGamescopePacesEarlySubmissions(116)", [] { testGamescopePacesEarlySubmissions(116); });
+    runNamed("testCompositorAdmissionKeepsDecodedFrameReplaceable()", testCompositorAdmissionKeepsDecodedFrameReplaceable);
+    runNamed("testSoftwareSmoothingFollowsNativeCadenceOwnership()", [&] {
+        testSoftwareSmoothingFollowsNativeCadenceOwnership();
+    });
     runNamed("testTelemetrySnapshotsRemainCumulative()", [&] { testTelemetrySnapshotsRemainCumulative(); });
     runNamed("testSuspendDiscardAndFreshFrame()", [&] { testSuspendDiscardAndFreshFrame(); });
     runNamed("testCancelledPreparedFenceTrace()", [&] { testCancelledPreparedFenceTrace(); });
@@ -4605,7 +4787,12 @@ int main()
     runNamed("testDxgiGuardWithoutAlignmentTrace()", [&] { testDxgiGuardWithoutAlignmentTrace(); });
     runNamed("testMetalFailedPreparationFeedback()", [&] { testMetalFailedPreparationFeedback(); });
     runNamed("testReconnectPreservesCompletedTraces()", [&] { testReconnectPreservesCompletedTraces(); });
-    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode()", [&] { testDeepTraceRequestsNativeObservationsWithoutChangingMode(); });
+    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode (warm start)", [&] {
+        testDeepTraceRequestsNativeObservationsWithoutChangingMode(true);
+    });
+    runNamed("testDeepTraceRequestsNativeObservationsWithoutChangingMode (cold start)", [&] {
+        testDeepTraceRequestsNativeObservationsWithoutChangingMode(false);
+    });
     if(qEnvironmentVariable("MOONLIGHT_VRR_TEST_SKIP_RESERVATION")!="1")
         testTrajectoryReadySuccessorReservation();
     runNamed("testFixedReserveReplacementRequiresReadySuccessor()", [&] { testFixedReserveReplacementRequiresReadySuccessor(); });

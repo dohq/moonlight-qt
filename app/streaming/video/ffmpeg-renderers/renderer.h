@@ -3,6 +3,7 @@
 #include "SDL_compat.h"
 
 #include <array>
+#include <functional>
 
 #include "streaming/video/decoder.h"
 #include "streaming/video/overlaymanager.h"
@@ -135,13 +136,15 @@ private:
 #define RENDERER_ATTRIBUTE_1080P_MAX 0x02
 #define RENDERER_ATTRIBUTE_HDR_SUPPORT 0x04
 #define RENDERER_ATTRIBUTE_NO_BUFFERING 0x08
-#define RENDERER_ATTRIBUTE_FORCE_PACING 0x10
 
 class IVrrFramePresenter;
 class IPyroWaveSurfacePool;
 class IPyroWaveVulkanPool;
 
 class GpuTrace;
+struct VrrPresentFeedback;
+using CapturePresentObserver = std::function<void(const VrrPresentFeedback&)>;
+
 class IFFmpegRenderer : public Overlay::IOverlayRenderer {
 public:
     enum class RendererType {
@@ -165,6 +168,12 @@ public:
     virtual bool initialize(PDECODER_PARAMETERS params) = 0;
     virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) = 0;
     virtual void renderFrame(AVFrame* frame) = 0;
+
+    // Renderers opt in only when they can report a successful native
+    // submission. Asynchronous renderers may retain the observer.
+    virtual void renderFrameWithCaptureTiming(AVFrame* frame, const CapturePresentObserver&) {
+        renderFrame(frame);
+    }
     virtual GpuTrace* gpuDiagnosticTrace() { return nullptr; }
 
     enum class InitFailureReason
@@ -267,6 +276,9 @@ public:
     // Renderers opt into VRR through a separate presenter rather than changing
     // renderFrame().  The ordinary fixed and unpaced paths continue to call
     // renderFrame() exactly as before.
+    // The selected swapchain may synchronize even when tearing was requested.
+    virtual bool synchronizesBufferedPresentation(bool vsync) const { return vsync; }
+
     virtual IVrrFramePresenter* getVrrFramePresenter() {
         return nullptr;
     }

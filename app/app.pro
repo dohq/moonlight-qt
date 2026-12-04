@@ -36,6 +36,10 @@ DEFINES += QT_DEPRECATED_WARNINGS
 # You can also select to disable deprecated APIs only up to a certain version of Qt.
 DEFINES += QT_DISABLE_DEPRECATED_BEFORE=0x060000    # disables all the APIs deprecated before Qt 6.0.0
 
+!isEmpty(MOONLIGHT_PACKAGE_SOURCE) {
+    DEFINES += MOONLIGHT_PACKAGE_SOURCE=\\\"$$MOONLIGHT_PACKAGE_SOURCE\\\"
+}
+
 BASE_VERSION = $$cat(version.txt)
 MOONLIGHT_VERSION = $$(CI_VERSION)
 isEmpty(MOONLIGHT_VERSION) {
@@ -450,6 +454,9 @@ libplacebo {
         streaming/video/ffmpeg-renderers/plvkpresentation.h \
         streaming/video/ffmpeg-renderers/plvkswapchain.h
     linux {
+        # Granite builds against its own Vulkan headers in the PyroWave
+        # subproject. Use the package's libplacebo headers only here.
+        !isEmpty(MOONLIGHT_VULKAN_INCLUDE): INCLUDEPATH += $$MOONLIGHT_VULKAN_INCLUDE
         SOURCES += streaming/video/ffmpeg-renderers/vulkantiming.cpp
         HEADERS += streaming/video/ffmpeg-renderers/vulkantiming.h
     }
@@ -501,8 +508,7 @@ win32:!winrt {
         streaming/video/ffmpeg-renderers/dxva2.cpp \
         streaming/video/ffmpeg-renderers/d3d11va.cpp \
         streaming/video/ffmpeg-renderers/d3d11composition.cpp \
-        streaming/video/ffmpeg-renderers/d3d11pyrowave.cpp \
-        streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.cpp
+        streaming/video/ffmpeg-renderers/d3d11pyrowave.cpp
 
     HEADERS += \
         streaming/video/ffmpeg-renderers/dxva2.h \
@@ -516,8 +522,7 @@ win32:!winrt {
         streaming/video/ffmpeg-renderers/dxgiwaitable.h \
         streaming/video/ffmpeg-renderers/d3d11decodecompletion.h \
         streaming/video/ffmpeg-renderers/d3d11fencewait.h \
-        streaming/video/ffmpeg-renderers/d3d11presentpolicy.h \
-        streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.h
+        streaming/video/ffmpeg-renderers/d3d11presentpolicy.h
 }
 macx {
     message(VideoToolbox renderer selected)
@@ -568,11 +573,9 @@ wayland {
     message(Wayland extensions enabled)
 
     DEFINES += HAS_WAYLAND
-    SOURCES += streaming/video/ffmpeg-renderers/pacer/waylandvsyncsource.cpp
     SOURCES += streaming/video/ffmpeg-renderers/waylandfeedback/wayland.cpp \
                streaming/video/ffmpeg-renderers/protocols/presentation-time-protocol.c
     HEADERS += streaming/video/ffmpeg-renderers/waylandfeedback/wayland.h
-    HEADERS += streaming/video/ffmpeg-renderers/pacer/waylandvsyncsource.h
 }
 # Keeps KWin able to scan a fullscreen stream out directly. It loads
 # libwayland-client at runtime and reads KMS state with ioctls, so it is also
@@ -790,3 +793,8 @@ SOURCES += $$PWD/streaming/video/ffmpeg-renderers/pacer/vrr/profile.cpp
 
 # Compact presentation-only stats formatter.
 HEADERS += streaming/video/performancestats.h
+
+linux {
+    SOURCES += streaming/gr10recovery.cpp
+    HEADERS += streaming/gr10recovery.h
+}

@@ -1,8 +1,14 @@
 #include "systemproperties.h"
 #include "utils.h"
 
+#include <QDir>
+#include <QFile>
 #include <QGuiApplication>
 #include <QLibraryInfo>
+
+#ifdef Q_OS_LINUX
+#include "streaming/gr10recovery.h"
+#endif
 
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
@@ -49,12 +55,49 @@ private:
     SystemProperties* m_Properties;
 };
 
+SystemProperties::BenqGr10State SystemProperties::benqGr10State()
+{
+#ifdef Q_OS_LINUX
+    const QDir usb(QStringLiteral("/sys/bus/usb/devices"));
+    for (const QString& name : usb.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (name.contains(':')) {
+            continue; // USB interface, not the device descriptor
+        }
+        const QDir device(usb.filePath(name));
+        QFile vendor(device.filePath(QStringLiteral("idVendor")));
+        QFile product(device.filePath(QStringLiteral("idProduct")));
+        if (vendor.open(QIODevice::ReadOnly) && vendor.readAll().trimmed() == "04a5" &&
+                product.open(QIODevice::ReadOnly) && product.readAll().trimmed() == "b103") {
+            return Gr10Recovery::deviceAccess() == 1 ? Gr10Ready : Gr10Unavailable;
+        }
+    }
+#endif
+    return Gr10Absent;
+}
+
+bool SystemProperties::supportsSteamPerformanceOverlayWarning()
+{
+#if defined(Q_OS_LINUX) && defined(MOONLIGHT_FLATPAK_BUILD)
+    return QGuiApplication::platformName() == QStringLiteral("xcb") &&
+           qgetenv("SteamOS") == "1" &&
+           qgetenv("XDG_CURRENT_DESKTOP") == "gamescope" &&
+           qgetenv("XDG_SESSION_DESKTOP") == "gamescope";
+#else
+    return false;
+#endif
+}
+
 SystemProperties::SystemProperties()
 {
     versionString = QString(VERSION_STR);
     hasDesktopEnvironment = WMUtils::isRunningDesktopEnvironment();
     isRunningWayland = WMUtils::isRunningWayland();
     isRunningXWayland = isRunningWayland && QGuiApplication::platformName() == "xcb";
+#ifdef Q_OS_LINUX
+    isGamescopeSession = !qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY") ||
+                         !qEnvironmentVariableIsEmpty("GAMESCOPE_XWAYLAND_DISPLAY") ||
+                         qgetenv("XDG_CURRENT_DESKTOP").toLower().split(':').contains("gamescope");
+#endif
     usesMaterial3Theme = QLibraryInfo::version() >= QVersionNumber(6, 5, 0);
 
 #ifdef Q_OS_DARWIN
@@ -175,34 +218,6 @@ int SystemProperties::getRefreshRate(int displayIndex)
     return monitorRefreshRates.value(displayIndex);
 }
 
-int SystemProperties::getUltraLowLatencyVrrFpsLimit()
-{
-    if (ultraLowLatencyVrrFpsLimit >= 0) return ultraLowLatencyVrrFpsLimit;
-    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) return 0;
-
-    int limit = 0;
-    SDL_Window* probe = StreamUtils::ultraLowLatencyVrrPlatformSupported() ?
-        StreamUtils::createTestWindow() : nullptr;
-    for (int index = 0; index < SDL_GetNumVideoDisplays(); ++index) {
-        SDL_DisplayMode desktopMode = {};
-        if (SDL_GetDesktopDisplayMode(index, &desktopMode) != 0) continue;
-        int refreshHz = desktopMode.refresh_rate;
-#ifdef Q_OS_DARWIN
-        const auto nativeTiming = queryMacDisplayTimingForDisplay(index);
-        if (nativeTiming.hasValidTiming()) refreshHz = nativeTiming.maximumFramesPerSecond;
-#endif
-        if (probe) {
-            SDL_SetWindowPosition(probe, SDL_WINDOWPOS_CENTERED_DISPLAY(index), SDL_WINDOWPOS_CENTERED_DISPLAY(index));
-        }
-        const bool supported = probe && SDL_GetWindowDisplayIndex(probe) == index &&
-            StreamUtils::supportsUltraLowLatencyVrr(probe, refreshHz);
-        limit = qMax(limit, VrrRatePolicy::ultraLowLatencyMaxFps(refreshHz, supported));
-    }
-    if (probe) SDL_DestroyWindow(probe);
-    SDL_QuitSubSystem(SDL_INIT_VIDEO);
-    return ultraLowLatencyVrrFpsLimit = limit;
-}
-
 void SystemProperties::startAsyncLoad()
 {
     if (systemPropertyQueryThread) {
@@ -267,7 +282,6 @@ void SystemProperties::refreshDisplays()
     monitorNativeResolutions.clear();
     monitorSafeAreaResolutions.clear();
     monitorRefreshRates.clear();
-    ultraLowLatencyVrrFpsLimit = -1;
 
     SDL_DisplayMode bestMode;
     for (int displayIndex = 0; displayIndex < SDL_GetNumVideoDisplays(); displayIndex++) {

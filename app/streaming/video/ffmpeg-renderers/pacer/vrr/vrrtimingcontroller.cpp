@@ -88,30 +88,6 @@ uint64_t clampUnsigned(uint64_t value, uint64_t low, uint64_t high)
     return std::max(low, std::min(value, high));
 }
 
-template<typename T>
-T percentile(const std::deque<T>& values, unsigned int requestedPercentile)
-{
-    if (values.empty()) {
-        return 0;
-    }
-    std::vector<T> ordered(values.begin(), values.end());
-    const unsigned int percentileValue = std::min(100U, requestedPercentile);
-    const size_t rank = std::max<size_t>(
-        1, (ordered.size() * percentileValue + 99) / 100);
-    std::nth_element(ordered.begin(), ordered.begin() + rank - 1,
-                     ordered.end());
-    return ordered[rank - 1];
-}
-
-template<typename T>
-void appendBounded(std::deque<T>& values, T value, size_t limit)
-{
-    while (values.size() >= limit) {
-        values.pop_front();
-    }
-    values.push_back(value);
-}
-
 uint64_t intervalQualityWindowUs(const VrrTimingParameters& parameters)
 {
     return parameters.playoutReadinessWindowUs;
@@ -136,18 +112,31 @@ uint64_t intervalQualityToleranceUs(const VrrTimingParameters& parameters)
 std::string vrrCalibrationPolicy(const VrrTimingParameters& parameters)
 {
     std::string result;
+    // Fields added after a policy shipped stay out of the identity while
+    // they hold their default, so earlier VRR calibration remains valid.
 #define VRR_CALIBRATION_PARAMETER(type, jsonName, memberName, defaultValue) \
-    result += "\n" #jsonName "="; \
-    result += std::to_string(parameters.memberName);
+    if (std::string(#jsonName) != "fixed_refresh_slots" || parameters.memberName != defaultValue) { \
+        result += "\n" #jsonName "="; \
+        result += std::to_string(parameters.memberName); \
+    }
     VRR_TIMING_PARAMETER_FIELDS(VRR_CALIBRATION_PARAMETER)
 #undef VRR_CALIBRATION_PARAMETER
     return result;
 }
 
 VrrTimingParameters vrrTimingParametersForSession(
-    const VrrSessionConfig& config, bool nativeSynchronizedPresentation,
+    const VrrSessionConfig& sessionConfig, bool nativeSynchronizedPresentation,
     bool nativeScheduledPresentation, bool allowUnlatchedTearing)
 {
+    // A fixed-refresh compositor shows each frame on a whole refresh and
+    // absorbs any timing inside the refresh window. Source-cadence retiming
+    // there cannot smooth what reaches the screen; it only costs a refresh
+    // when it moves a frame past the compositor's cutoff. Frame Pacing is
+    // one frame per refresh instead, and the playout buffer is whole
+    // refreshes of lead (RefreshSlots). VRR keeps its own policy unchanged.
+    const bool fixedRefresh = sessionConfig.fixedRefresh && nativeSynchronizedPresentation;
+    VrrSessionConfig config = sessionConfig;
+    if (fixedRefresh) config.smoothFrameTiming = false;
     // Present on a tracked source cadence plus a learned delay. The readiness
     // reserve, its per-frame slewing, and every phase re-anchor are off on this
     // path: they each moved the target between frames the source had spaced
@@ -163,6 +152,7 @@ VrrTimingParameters vrrTimingParametersForSession(
         config.latencyMode : 1;
     const auto options = config.timingOptions.resolved(latencyMode);
     const bool vrr18 = config.vrr18IntervalFeedback;
+    parameters.unlatchedGuardUsesSourceSlack = vrr18;
     parameters.playoutVrr18IntervalFeedback = vrr18 ? Vrr18LatchedDirectGrowthBudget : 0;
     parameters.playoutIntervalToleranceUs = options.toleranceUs;
     // Presets change only the four user-visible values. Admission, release,
@@ -182,7 +172,7 @@ VrrTimingParameters vrrTimingParametersForSession(
     parameters.boundedCatchupEnabled = config.experimentalBoundedCatchup;
     parameters.normalizedSourceMapping = parameters.boundedCatchupEnabled;
     parameters.normalizedSourceIntrinsicDecodeGpu = parameters.boundedCatchupEnabled;
-    parameters.playoutCeilingPhaseReplacement = 3;
+    parameters.playoutCeilingPhaseReplacement = 4;
     parameters.playoutOffsetSendSpanNormalization = 1;
     if (parameters.boundedCatchupEnabled) {
         parameters.playoutCatchupCarryLimitUs = kCatchupCarryLimitUs;
@@ -349,7 +339,8 @@ VrrTimingParameters vrrTimingParametersForSession(
     }
     else if (config.smoothFrameTiming) {
         if (vrr18) {
-            parameters.smoothingMode = VrrSmoothingWorkerSourcePhase;
+            parameters.smoothingMode = VrrSmoothingWorkerCeilingBounded;
+            parameters.boundUnlatchedSourceCorrection = 1;
         }
         parameters.playoutSmoothingOwnMovement = 1;
         parameters.playoutSmoothingReadinessBound = vrr18;
@@ -409,11 +400,10 @@ VrrTimingParameters vrrTimingParametersForSession(
     // presenter latch that present from live frame statistics instead; the
     // flip queue then shows it at the earliest untorn refresh.
     parameters.nativeFlipProtection = 1;
-    if (allowUnlatchedTearing && !nativeSynchronizedPresentation) {
-        parameters.playoutAdaptiveOnly = 1;
+    if ((allowUnlatchedTearing || config.presentAtSourceDeadline) && !nativeSynchronizedPresentation) {
+        parameters.playoutAdaptiveOnly = config.presentAtSourceDeadline ? 2 : 1;
         parameters.nativeFlipProtection = 0;
-        // Keep a full display period between submissions. Extra guard time
-        // would make that floor slower than the source at the refresh ceiling.
+        // Tearing needs no guard margin. Historical mode 1 still has a one-period floor.
         parameters.minimumGuardUs = 0;
         parameters.maximumBaseGuardUs = 0;
         parameters.maximumAdaptiveGuardUs = 0;
@@ -427,6 +417,14 @@ VrrTimingParameters vrrTimingParametersForSession(
         parameters.playoutSmoothingReservePercentilePerMille = 0;
         parameters.playoutSmoothingReserveReleaseUsPerSecond = 0;
         parameters.playoutSmoothingResetSlewUs = 0;
+    }
+    if (fixedRefresh) {
+        parameters.fixedRefreshSlots = nativeScheduledPresentation ? 2 :
+            sessionConfig.smoothFrameTiming ? 1 : 3;
+        // Replacement sheds phase measured against sub-refresh targets. The
+        // refresh plan releases whole refreshes of lead itself.
+        parameters.playoutCeilingPhaseReplacement = 0;
+        parameters.playoutCatchupPerMille = 0;
     }
     return parameters;
 }
@@ -458,7 +456,7 @@ void VrrTimingController::reset()
         m_Config.streamRateHz, m_DisplayPeriodUs * kQ16One);
     m_ConfiguredStreamPeriodUs = std::max<uint64_t>(
         1, roundedQ16(m_ConfiguredStreamPeriodQ16));
-    m_BaseGuardUs = clampUnsigned(
+    m_ConfiguredBaseGuardUs = clampUnsigned(
         m_DisplayPeriodUs / m_Parameters.baseGuardDivisor,
         m_Parameters.minimumGuardUs,
         m_Parameters.maximumBaseGuardUs);
@@ -474,7 +472,23 @@ void VrrTimingController::reset()
     m_ReadinessFloorUpdatedUs = 0;
     m_CleanSpacingFrames = 0;
     m_PhaseErrorFrames = 0;
+    configureRefreshSlots();
+    m_RefreshSlots.resetGrid();
+    m_FixedRefreshSubmissions = {};
+    m_FixedRefreshSubmissionNext = 0;
+    m_FixedRefreshLastDisplayUs = 0;
+    m_FixedRefreshLastDisplayId = 0;
     clearTimeline(false);
+}
+
+void VrrTimingController::configureRefreshSlots()
+{
+    Vrr13::RefreshSlots::Config refreshConfig;
+    refreshConfig.periodUs = m_Parameters.fixedRefreshSlots != 0 ? m_DisplayPeriodUs : 0;
+    refreshConfig.targetPerMillion = m_Parameters.playoutOnTimeTargetPerMillion;
+    refreshConfig.windowUs = std::max<uint64_t>(m_Parameters.playoutReadinessWindowUs, 1000000);
+    refreshConfig.framePacing = m_Parameters.fixedRefreshSlots == 1;
+    m_RefreshSlots.configure(refreshConfig);
 }
 
 void VrrTimingController::rebase()
@@ -485,6 +499,8 @@ void VrrTimingController::rebase()
 
 void VrrTimingController::clearTimeline(bool retainLearnedBudgets)
 {
+    m_RefreshSlots.breakSequence();
+    m_FixedRefreshIntendedValid = false;
     const uint64_t previousReadinessDemandUs = m_ReadinessDemandUs;
     const uint64_t previousAppliedReadinessReserveUs =
         m_AppliedReadinessReserveUs;
@@ -495,6 +511,8 @@ void VrrTimingController::clearTimeline(bool retainLearnedBudgets)
     const uint64_t previousTargetWakeLeadUs = m_TargetWakeLeadUs;
     const uint64_t previousGpuReadinessLeadUs = m_GpuReadinessLeadUs;
     const uint64_t previousGuardUs = m_GuardUs;
+    m_BaseGuardUs = m_ConfiguredBaseGuardUs;
+    m_UnlatchedGuardDebtUs = 0;
 
     m_SourcePeriodUsQ16 = m_ConfiguredStreamPeriodQ16;
     m_SourcePeriodUs = std::max<uint64_t>(
@@ -818,8 +836,11 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
         }
     }
 
+    if (!m_CanLatchPresentation && m_Parameters.unlatchedGuardUsesSourceSlack) {
+        updateUnlatchedGuard(cadence);
+    }
     const bool variableCadence = (m_Parameters.smoothingMode == VrrSmoothingWorkerInterval ||
-        m_Parameters.smoothingMode == VrrSmoothingWorkerSourcePhase) &&
+        m_Parameters.usesWorkerSourcePhase()) &&
         hasVariableSourceCadence();
     if (m_VariableSourceSmoothing && !variableCadence) {
         resetCadenceSmoothing();
@@ -900,8 +921,23 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
                 retimingUs = std::max(retimingUs, -static_cast<int64_t>(
                     saturatingAdd(delayBeforeUs, smoothingReserveUs)));
             }
+            // A variable source can return to a one-refresh interval while
+            // its fitted period still reflects earlier, slower frames. A
+            // latching presenter can already space this pair. Bound the
+            // extra hold introduced by smoothing to the user's tolerance.
+            const auto toleranceUs = intervalQualityToleranceUs(m_Parameters);
+            if (m_Parameters.smoothingMode == VrrSmoothingWorkerCeilingBounded &&
+                    m_CanLatchPresentation && m_VariableSourceSmoothing &&
+                    !rebased && cadence.usedRtpTimestamp && cadence.frameDelta == 1 &&
+                    !withinPercent(cadence.intervalUs, m_SourcePeriodUs, 25) &&
+                    cadence.intervalUs + toleranceUs >= m_DisplayPeriodUs &&
+                    cadence.intervalUs <= m_DisplayPeriodUs + toleranceUs) {
+                const int64_t earliestUs = -int64_t(saturatingAdd(delayBeforeUs, smoothingReserveUs));
+                const int64_t limitUs = std::max(earliestUs, previousRetimingUs + int64_t(toleranceUs));
+                retimingUs = std::min(retimingUs, limitUs);
+            }
             desiredRetimingUs = retimingUs;
-            if (readinessBoundedSmoothing && (m_Parameters.smoothingMode == VrrSmoothingWorkerSourcePhase ||
+            if (readinessBoundedSmoothing && (m_Parameters.usesWorkerSourcePhase() ||
                     m_Parameters.smoothingMode == VrrSmoothingWorkerInterval ||
                     m_Parameters.smoothingMode == VrrSmoothingWorkerPhaseLocked ||
                     m_Parameters.smoothingMode == VrrSmoothingAbsorb)) {
@@ -1269,7 +1305,7 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
         const bool queueOwnsSpacing = m_Parameters.latchedFloorDisabled >= 2 &&
             m_CanLatchPresentation && m_LatchedPresentation &&
             !m_Parameters.nativeScheduledPresentation;
-        if (queueOwnsSpacing && m_Parameters.latchedFloorDisabled >= 3) {
+        if (!m_Parameters.enforceScanoutSpacing() || (queueOwnsSpacing && m_Parameters.latchedFloorDisabled >= 3)) {
             // The queue already owns physical display spacing. Reapplying a
             // raw CPU-enqueue floor here bypasses PhaseTrajectory::commit()'s
             // tolerance gate: even entirely in-tolerance wake-up variation
@@ -1291,7 +1327,7 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
         trajectory = m_PhaseTrajectory.plan(uint64_t(frame.frameNumber()),
             addSigned(m_SourceTimeUs, smoothingUs), originalTargetUs, targetUs,
             saturatingAdd(nowUs, saturatingAdd(renderOffsetUs, m_Parameters.presentationSafetyUs)),
-            m_DisplayPeriodUs, ownershipFloor, intervalQualityToleranceUs(m_Parameters),
+            !m_Parameters.enforceScanoutSpacing() ? 0 : m_DisplayPeriodUs, ownershipFloor, intervalQualityToleranceUs(m_Parameters),
             m_SourcePeriodUs, valid, catchupCarryLimitUs());
         targetUs = trajectory.targetUs;
         requestedPhaseTargetUs = std::max(requestedPhaseTargetUs, trajectory.requestedTargetUs);
@@ -1481,35 +1517,33 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
             !decision.phaseDiscontinuity && !decision.sourceRateChanged &&
             m_CadenceSamples.size() >= m_Parameters.minimumCadenceSamples &&
             m_SourcePeriodUs <= saturatingAdd(m_DisplayPeriodUs, m_DisplayPeriodUs / 1000)) {
-        uint64_t standingUs = decision.plannedExtraDelayUs();
         // Ongoing source displacement at the ceiling also leaves on-screen
         // phase that no replacement can cure; allow 1 ms of it, as the
         // disturbance contracts do, so jitter never sheds frames steadily.
         constexpr uint64_t kSourceDisplacementUs = 1000;
-        uint64_t physicalUs = 0, removableUs = 0;
-        if (m_Parameters.playoutCeilingPhaseReplacement != 0) {
-            // Smoothing revisions cap the planned recovery to their budget, but
-            // a synchronized flip still waits a refresh after the previous one:
-            // the capped plan hid 4-6 ms of on-screen phase. Measure the frame
-            // where it can actually appear, relative to its own smoothed slot.
-            uint64_t shownUs = decision.targetUs;
-            if (decision.latchedPresentation && m_HaveLastSubmission)
-                shownUs = std::max(shownUs, saturatingAdd(spacingAnchorUs(), m_DisplayPeriodUs));
-            const uint64_t smoothingUs = uint64_t(std::max<int64_t>(0, decision.cadenceSmoothingUs));
-            physicalUs = (shownUs - std::min(shownUs, decision.originalTargetUs)) + smoothingUs;
-            // Only phase beyond the frame's own readiness can be shed: input
-            // that stays late (a latency step) arrives as late after any
-            // replacement, so it is not removable and costs no replacement.
-            // The target exceeds the requested phase only by readiness.
-            const uint64_t readyUs = decision.targetUs > decision.requestedPhaseTargetUs ? decision.targetUs : 0;
-            const uint64_t heldFromUs = std::max(readyUs, decision.originalTargetUs);
-            removableUs = (shownUs - std::min(shownUs, heldFromUs)) + smoothingUs;
-            // Policy 2 grants the plan the on-screen allowance too: shedding
-            // 0.55 ms of post-miss recovery cost Smooth one skip per late frame.
-            standingUs = m_Parameters.playoutCeilingPhaseReplacement >= 2 ?
-                removableUs - std::min(removableUs, kSourceDisplacementUs) :
-                std::max(standingUs, physicalUs - std::min(physicalUs, kSourceDisplacementUs));
-        }
+        const uint64_t smoothingUs = uint64_t(std::max<int64_t>(0, decision.cadenceSmoothingUs));
+        // Smoothing revisions cap the planned recovery to their budget, but
+        // a synchronized flip still waits a refresh after the previous one:
+        // the capped plan hid 4-6 ms of on-screen phase. Measure the frame
+        // where it can actually appear, relative to its own smoothed slot.
+        uint64_t shownUs = decision.targetUs;
+        if (decision.latchedPresentation && m_HaveLastSubmission)
+            shownUs = std::max(shownUs, saturatingAdd(spacingAnchorUs(), m_DisplayPeriodUs));
+        const uint64_t slotDelayUs = shownUs - std::min(shownUs, decision.originalTargetUs);
+        const uint64_t physicalUs = saturatingAdd(slotDelayUs, smoothingUs);
+        // Only phase beyond the frame's own readiness can be shed: input
+        // that stays late (a latency step) arrives as late after any
+        // replacement, so it is not removable and costs no replacement.
+        // The target exceeds the requested phase only by readiness.
+        const uint64_t readyUs = decision.targetUs > decision.requestedPhaseTargetUs ? decision.targetUs : 0;
+        const uint64_t heldFromUs = std::max(readyUs, decision.originalTargetUs);
+        const uint64_t removableSlotDelayUs = shownUs - std::min(shownUs, heldFromUs);
+        const uint64_t removableUs = saturatingAdd(removableSlotDelayUs, smoothingUs);
+        // Policy 2 grants the plan the on-screen allowance too: shedding
+        // 0.55 ms of post-miss recovery cost Smooth one skip per late frame.
+        const uint64_t standingUs = m_Parameters.playoutCeilingPhaseReplacement >= 2 ?
+            removableUs - std::min(removableUs, kSourceDisplacementUs) :
+            std::max(decision.plannedExtraDelayUs(), physicalUs - std::min(physicalUs, kSourceDisplacementUs));
         m_FullRatePhase[m_FullRatePhaseNext] = standingUs;
         m_FullRatePhaseNext = (m_FullRatePhaseNext + 1) % m_FullRatePhase.size();
         m_FullRatePhaseCount = std::min(m_FullRatePhaseCount + 1, m_FullRatePhase.size());
@@ -1566,29 +1600,34 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
             // stays with the 32-frame rule. (Time since decoder output would
             // also count the frame's wait behind the previous present.)
             const uint64_t decodeSideUs = frame.decodeSyncWaitUs();
-            // Shedding continues while each replacement sheds, and would shed,
-            // at least half a refresh.
+            // A latch-capable presenter can use the intended smoothing delay.
+            // Measure a sudden step from the smoothed slot, and keep counting
+            // all delay in the standing-phase check above.
+            const bool useSmoothedSlot = m_Parameters.playoutCeilingPhaseReplacement >= 4 && m_CanLatchPresentation;
+            const uint64_t stepPhaseUs = useSmoothedSlot ? slotDelayUs : physicalUs;
+            const uint64_t stepRemovableUs = useSmoothedSlot ? removableSlotDelayUs : removableUs;
+            // Continue shedding only while each replacement repays at least half a refresh.
             const bool continuing = m_CeilingShedding;
-            const bool removableStep = stepped(removableUs, m_CeilingLastRemovableUs);
+            const bool removableStep = stepped(stepRemovableUs, m_CeilingLastRemovableUs);
             // A new shed starts at most once per 32-frame window, the 32-frame
             // rule's own cadence: in a lossy, chaotic span (a 2026-10-20
             // capture) phase stepped past a refresh every few frames, and
             // shedding each step cost 50 replacements where policy 1 took 14.
             const bool replace = continuing ?
-                physicalUs > m_DisplayPeriodUs / 2 &&
-                    saturatingAdd(physicalUs, m_DisplayPeriodUs / 2) <= m_CeilingShedFromUs :
+                stepPhaseUs > m_DisplayPeriodUs / 2 &&
+                    saturatingAdd(stepPhaseUs, m_DisplayPeriodUs / 2) <= m_CeilingShedFromUs :
                 m_CeilingFramesSinceShed >= m_FullRatePhase.size() &&
-                    (removableStep || stepped(physicalUs, m_CeilingLastPhaseUs)) &&
-                    physicalUs > saturatingAdd(shedThresholdUs, decodeSideUs);
+                    (removableStep || stepped(stepPhaseUs, m_CeilingLastPhaseUs)) &&
+                    stepPhaseUs > saturatingAdd(shedThresholdUs, decodeSideUs);
             m_CeilingShedding = replace;
             m_CeilingFramesSinceShed = replace ? 0 : m_CeilingFramesSinceShed + 1;
             if (replace) {
-                m_CeilingShedFromUs = physicalUs;
+                m_CeilingShedFromUs = stepPhaseUs;
                 decision.trajectory.resyncRecommended = true;
                 // A frame more than a refresh late itself would already have
                 // an on-time successor decoded: one that is not ready within a
                 // quarter refresh is as late, and replacing it sheds nothing.
-                if (physicalUs - removableUs > m_DisplayPeriodUs)
+                if (slotDelayUs - removableSlotDelayUs > m_DisplayPeriodUs)
                     decision.replacementWaitUs = std::max<uint64_t>(1, m_DisplayPeriodUs / 4);
             }
             // A step in phase on one frame that its own late readiness caused
@@ -1598,14 +1637,13 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
             // scheduled presentation hold 6.8 ms under 1 ms stamp jitter.
             // Revision 14 qualifies/renews from that proven late readiness
             // even if cold-start or previously earned phase is already higher.
-            else if (m_CeilingLastPhaseValid && physicalUs - removableUs > kSourceDisplacementUs &&
-                    physicalUs - removableUs > kSourceDisplacementUs) {
+            else if (m_CeilingLastPhaseValid && slotDelayUs - removableSlotDelayUs > kSourceDisplacementUs) {
                 m_CeilingEarnedPhaseUs = std::max(m_CeilingEarnedPhaseUs, std::min(physicalUs, m_DisplayPeriodUs));
                 m_CeilingEarnedPeakUs = m_CeilingEarnedPhaseUs;
                 m_CeilingEarnedAtUs = nowUs;
             }
-            m_CeilingLastPhaseUs = physicalUs;
-            m_CeilingLastRemovableUs = removableUs;
+            m_CeilingLastPhaseUs = stepPhaseUs;
+            m_CeilingLastRemovableUs = stepRemovableUs;
             m_CeilingLastPhaseValid = true;
             keptUs = std::max(keptUs, m_CeilingEarnedPhaseUs);
         }
@@ -1762,6 +1800,36 @@ VrrTimingDecision VrrTimingController::schedule(const PacedFrame& frame,
     }
     else {
         resetCadenceSmoothing();
+    }
+    if (m_Parameters.fixedRefreshSlots != 0) {
+        // Score against the source cadence rounded to whole refreshes.
+        m_Pending.fixedRefreshSourceIntervalUs = timestampPlayout && !rebased && !reseedPhase &&
+            cadence.eligible && !cadence.phaseDiscontinuity && !cadence.sourceRateChanged &&
+            cadence.frameDelta == 1 ? cadence.intervalUs : 0;
+        if (m_Parameters.fixedRefreshWorkerPaced()) {
+            // The frame goes to the compositor as soon as it is ready, held
+            // only until its predecessor's refresh with Frame Pacing. Its
+            // deadline is the cutoff of the refresh it is planned on.
+            const auto plan = m_RefreshSlots.plan(readyTargetUs, decision.sourceTimeUs, nowUs);
+            decision.trajectory.resyncRecommended = plan.valid &&
+                plan.release != Vrr13::RefreshSlots::Release::None;
+            decision.replacementWaitUs = 0;
+            if (plan.valid) {
+                decision.targetUs = std::max(plan.holdUntilUs, nowUs);
+                decision.originalTargetUs = plan.cutoffUs;
+                decision.requestedPhaseTargetUs = decision.targetUs;
+                decision.renderStartUs = std::min(decision.renderStartUs, nowUs);
+                decision.playoutDelayUs = plan.standingUs;
+                decision.presentationFloorPushUs = 0;
+                decision.recoveryAddedUs = 0;
+                decision.originalScanoutUs = plan.refreshUs;
+                decision.predictedScanoutUs = plan.refreshUs;
+                decision.latchedPresentation = true;
+                if (decision.trajectory.resyncRecommended)
+                    decision.replacementWaitUs = std::max<uint64_t>(1, plan.replacementWaitUs);
+                m_Pending.smoothness.intended = plan.cutoffUs;
+            }
+        }
     }
     return decision;
 }
@@ -1941,7 +2009,7 @@ int64_t VrrTimingController::cadenceSmoothingAdjustUs(
         const uint64_t toleranceUs = intervalQualityToleranceUs(m_Parameters);
         const auto minimumGapTicks = saturatingAdd(m_DisplayPeriodUs, toleranceUs) * kRtpClockRate /
             kMicrosecondsPerSecond;
-        const bool sourceHasHeadroom = m_Parameters.smoothingMode == VrrSmoothingWorkerSourcePhase &&
+        const bool sourceHasHeadroom = m_Parameters.usesWorkerSourcePhase() &&
             std::adjacent_find(m_CadenceSamples.begin(), m_CadenceSamples.end(),
                 [minimumGapTicks](const CadenceSample& earlier, const CadenceSample& later) {
                     return later.rtpTicks - earlier.rtpTicks <=
@@ -1957,6 +2025,14 @@ int64_t VrrTimingController::cadenceSmoothingAdjustUs(
             const int64_t priorErrorUs = std::clamp(periodUs - previousGapUs, -int64_t(toleranceUs), int64_t(toleranceUs));
             const int64_t phaseShiftUs = (2 * (periodUs - int64_t(intervalUs)) + priorErrorUs) / 3;
             correctionUs = (pairDifferenceUs / 4 + phaseShiftUs) * rawGain / 2000;
+        }
+        else if (!m_CanLatchPresentation && m_Parameters.boundUnlatchedSourceCorrection &&
+                 m_Parameters.smoothingMode == VrrSmoothingWorkerCeilingBounded &&
+                 !withinPercent(m_DisplayPeriodUs, m_SourcePeriodUs, 25)) {
+            // Recent RTP intervals reached the display floor while the fit
+            // still reflects slower frames. A software-spaced presenter
+            // cannot recover a large phase swing on the next full-rate frame.
+            correctionUs = std::clamp(correctionUs, -int64_t(toleranceUs), int64_t(toleranceUs));
         }
         m_SmoothingEngaged = true;
         return std::clamp(correctionUs, -int64_t(saturatingAdd(playoutDelayUs, reserveUs)),
@@ -2586,10 +2662,10 @@ void VrrTimingController::noteSchedulerDelays(uint64_t renderDelayUs,
                                               bool targetDelayValid)
 {
     m_Pending.renderSchedulerUs = renderDelayUs;
-    appendBounded(m_RenderSchedulerDelays, renderDelayUs,
+    m_RenderSchedulerDelays.append(renderDelayUs,
                   m_Parameters.schedulerLearningSamples);
     if (targetDelayValid) {
-        appendBounded(m_TargetSchedulerDelays, targetDelayUs,
+        m_TargetSchedulerDelays.append(targetDelayUs,
                       m_Parameters.schedulerLearningSamples);
     }
     updateLearnedBudgets();
@@ -2677,10 +2753,40 @@ void VrrTimingController::noteSubmission(bool submitted, bool cancelled,
         const bool taperRelease = m_Parameters.playoutIntervalReleaseTauUs && belowCeiling;
         const uint64_t intervalHoldUs = taperRelease && m_Parameters.playoutIntervalTaperHoldUs ?
             m_Parameters.playoutIntervalTaperHoldUs : m_Parameters.playoutMeanMissHoldUs;
+        uint64_t intervalIntendedUs = m_Pending.intervalIntendedUs;
+        uint64_t intervalSubmittedUs = submissionUs;
+        bool intervalSampleValid = true;
+        if (m_Parameters.fixedRefreshSlots != 0) {
+            // Fixed refresh: score the refresh each frame shows on against the
+            // source cadence rounded to refreshes. Handoff timing inside a
+            // refresh window is absorbed by the compositor and costs nothing.
+            const bool presented = submitted && !cancelled;
+            const uint64_t shownUs = m_Parameters.fixedRefreshWorkerPaced() ?
+                m_RefreshSlots.observeSubmission(presented, enqueueUs, ready,
+                    enqueueUs ? enqueueUs : m_Pending.inputObservationUs) :
+                presented ? m_RefreshSlots.observeUnplanned(enqueueUs) : 0;
+            if (shownUs) {
+                const uint64_t periodUs = m_RefreshSlots.periodUs();
+                const uint64_t sourceUs = m_Pending.fixedRefreshSourceIntervalUs;
+                const uint64_t steps = sourceUs ? std::max<uint64_t>(1, (sourceUs + periodUs / 2) / periodUs) : 0;
+                m_FixedRefreshIntendedUs = steps && m_FixedRefreshIntendedValid ?
+                    saturatingAdd(m_FixedRefreshIntendedUs, steps * periodUs) : shownUs;
+                m_FixedRefreshIntendedValid = true;
+                intervalIntendedUs = m_FixedRefreshIntendedUs;
+                intervalSubmittedUs = shownUs;
+            }
+            else {
+                // Before the refresh grid is known there is no visible
+                // outcome to score; CPU handoff spacing is not one.
+                m_FixedRefreshIntendedValid = false;
+                intervalSampleValid = false;
+            }
+        }
         {
-            m_IntervalBuffer.observe({m_Pending.smoothness.frame, m_Pending.intervalIntendedUs,
-                submissionUs, deadline, ready, p.applied,
-                submitted && !cancelled && m_Pending.intervalValid && m_Pending.hasPreparationDuration,
+            m_IntervalBuffer.observe({m_Pending.smoothness.frame, intervalIntendedUs,
+                intervalSubmittedUs, deadline, ready, p.applied,
+                submitted && !cancelled && m_Pending.intervalValid && m_Pending.hasPreparationDuration &&
+                    intervalSampleValid,
                 p.eligible,
                 serialServiceUs, p.decoderQueue, m_Pending.intervalSpacingFloorUs,
                 m_Pending.smoothedRtpSlotUs,
@@ -2827,7 +2933,7 @@ void VrrTimingController::noteSubmission(bool submitted, bool cancelled,
         if (!cancelled) {
 
             if (m_Pending.cadenceEligible) {
-                appendBounded(m_ReadyOffsets, m_Pending.readyOffsetUs,
+                m_ReadyOffsets.append(m_Pending.readyOffsetUs,
                               readinessLearningSampleLimit());
             }
             if (m_Parameters.playoutReadinessFloorPerMille != 0 &&
@@ -2848,8 +2954,7 @@ void VrrTimingController::noteSubmission(bool submitted, bool cancelled,
                     m_ReadinessPrediction.observe(m_PlayoutHistory, m_Pending.prediction,
                         m_Pending.preparationDurationUs, m_Pending.renderSchedulerUs);
                 }
-                appendBounded(m_PreparationDurations,
-                              m_Pending.preparationDurationUs,
+                m_PreparationDurations.append(m_Pending.preparationDurationUs,
                               m_Parameters.preparationLearningSamples);
             }
             updateReadinessModel();
@@ -2897,8 +3002,43 @@ const Vrr13::SmoothnessFeedback& VrrTimingController::activeSmoothnessFeedback(u
         m_SubmissionSmoothness : m_NativeSmoothness;
 }
 
+void VrrTimingController::noteFixedRefreshPresentation(const Vrr13::PresentationObservation& observation)
+{
+    if (observation.submitted && observation.idValid) {
+        m_FixedRefreshSubmissions[m_FixedRefreshSubmissionNext++ % m_FixedRefreshSubmissions.size()] =
+            {observation.id, observation.submission, 0};
+    }
+    if (!observation.sampleValid || !observation.sampleTime || observation.uncertainty > 500) return;
+    const auto kind = observation.timeKind;
+    if (kind != Vrr13::PresentationTimeKind::DisplayEvent &&
+            kind != Vrr13::PresentationTimeKind::DisplayEstimate &&
+            kind != Vrr13::PresentationTimeKind::RefreshReference) return;
+    // Every report is a refresh instant on the display's grid.
+    m_RefreshSlots.observeRefresh(observation.sampleTime);
+    // A refresh reference is not tied to one of our frames. A frame's own
+    // report also bounds the compositor's cutoff.
+    if (kind == Vrr13::PresentationTimeKind::RefreshReference || !observation.sampleId ||
+            (m_FixedRefreshLastDisplayId && observation.sampleId <= m_FixedRefreshLastDisplayId)) return;
+    // Whether the refresh before this one showed the predecessor decides
+    // between a missed cutoff and a queued frame; unknown is neither.
+    uint64_t predecessorDisplayUs = 0;
+    for (const auto& submission : m_FixedRefreshSubmissions) {
+        if (submission.id + 1 == observation.sampleId) predecessorDisplayUs = submission.displayUs;
+    }
+    for (auto& submission : m_FixedRefreshSubmissions) {
+        if (submission.id == observation.sampleId && submission.submissionUs) {
+            submission.displayUs = observation.sampleTime;
+            m_RefreshSlots.observePresented(submission.submissionUs, observation.sampleTime, predecessorDisplayUs);
+            break;
+        }
+    }
+    m_FixedRefreshLastDisplayId = observation.sampleId;
+    m_FixedRefreshLastDisplayUs = observation.sampleTime;
+}
+
 void VrrTimingController::notePresentation(const Vrr13::PresentationObservation& observation)
 {
+    if (m_Parameters.fixedRefreshSlots != 0) noteFixedRefreshPresentation(observation);
     // Production retains native cadence as diagnostic evidence. schedule()
     // ignores this model's lead/floor; buffer growth uses client submission
     // intervals with readiness attribution, independently of display feedback.
@@ -2952,13 +3092,10 @@ void VrrTimingController::updateLearnedBudgets()
 {
     if (!m_PreparationDurations.empty()) {
         m_RenderBaselineUs = std::min(
-            percentile(m_PreparationDurations,
-                       m_Parameters.renderBaselinePercentile),
+            m_PreparationDurations.percentile(m_Parameters.renderBaselinePercentile),
             m_SourcePeriodUs);
         m_RenderLeadUs = clampUnsigned(
-            saturatingAdd(percentile(
-                              m_PreparationDurations,
-                              m_Parameters.preparationPercentile),
+            saturatingAdd(m_PreparationDurations.percentile(m_Parameters.preparationPercentile),
                           m_Parameters.renderLeadSlackUs),
             renderLeadFloorUs(), renderLeadCeilingUs());
         // The p99 tail and readiness reserve share one hard policy budget.
@@ -2970,15 +3107,13 @@ void VrrTimingController::updateLearnedBudgets()
     if (!m_RenderSchedulerDelays.empty()) {
         m_RenderWakeLeadUs = std::min(
             m_Parameters.maximumRenderWakeLeadUs,
-            percentile(m_RenderSchedulerDelays,
-                       m_Parameters.schedulerPercentile));
+            m_RenderSchedulerDelays.percentile(m_Parameters.schedulerPercentile));
     }
 
     if (!m_TargetSchedulerDelays.empty()) {
         m_TargetWakeLeadUs = std::min(
             m_Parameters.maximumTargetWakeLeadUs,
-            percentile(m_TargetSchedulerDelays,
-                       m_Parameters.schedulerPercentile));
+            m_TargetSchedulerDelays.percentile(m_Parameters.schedulerPercentile));
     }
 }
 
@@ -2996,12 +3131,11 @@ void VrrTimingController::updateReadinessModel()
     // Near the display ceiling, preserve the p90 arrival tail because there is
     // too little cadence slack to absorb a late frame. Slower sources can use
     // p80 and avoid making the slowest fifth standing latency for every frame.
-    const int64_t lowUs = percentile(
-        m_ReadyOffsets, m_Parameters.readinessLowPercentile);
+    const int64_t lowUs = m_ReadyOffsets.percentile(m_Parameters.readinessLowPercentile);
     const unsigned int highPercentile = headroomUs() > m_DisplayPeriodUs ?
         m_Parameters.readinessLoosePercentile :
         m_Parameters.readinessTightPercentile;
-    const int64_t highUs = percentile(m_ReadyOffsets, highPercentile);
+    const int64_t highUs = m_ReadyOffsets.percentile(highPercentile);
     const uint64_t spreadUs = highUs > lowUs ?
         static_cast<uint64_t>(highUs - lowUs) : 0;
     const uint64_t candidateDemandUs = clampUnsigned(
@@ -3146,11 +3280,11 @@ uint64_t VrrTimingController::typicalRenderUs() const
         constexpr size_t kMinimumPreparationSamples = 8;
         if (m_PreparationDurations.size() < kMinimumPreparationSamples) return m_RenderLeadUs;
         const uint64_t periodUs = std::max(m_SourcePeriodUs, m_DisplayPeriodUs);
-        return std::clamp<uint64_t>(percentile(m_PreparationDurations, 50), 100,
+        return std::clamp<uint64_t>(m_PreparationDurations.percentile(50), 100,
                                     periodUs ? std::max<uint64_t>(periodUs, 100) : 100000);
     }
     return m_PreparationDurations.empty() ? m_RenderLeadUs :
-        std::clamp<uint64_t>(percentile(m_PreparationDurations, 50), 100, 100000);
+        std::clamp<uint64_t>(m_PreparationDurations.percentile(50), 100, 100000);
 }
 
 uint64_t VrrTimingController::recoveryHeadroomUs() const
@@ -3249,7 +3383,7 @@ uint64_t VrrTimingController::targetWakeLeadUs() const
 
 uint64_t VrrTimingController::earliestSubmissionUs() const
 {
-    if (!m_HaveLastSubmission) {
+    if (!m_HaveLastSubmission || !m_Parameters.enforceScanoutSpacing()) {
         return 0;
     }
     if (m_Parameters.nativeScheduledPresentation != 0) {
@@ -3795,6 +3929,9 @@ uint64_t VrrTimingController::latencyFixDelayLimitUs() const
 
 uint64_t VrrTimingController::playoutDelayCapUs() const
 {
+    // Fixed refresh buffers in whole refreshes (RefreshSlots). A sub-refresh
+    // delay is either absorbed by the compositor or costs a whole refresh.
+    if (m_Parameters.fixedRefreshSlots != 0) return 0;
     if (m_Parameters.playoutDelayCapSourcePeriodPerMille != 0) {
         const uint64_t capPeriodUs =
             m_Parameters.playoutDelayCapUsesObservedPeriod != 0 ?
@@ -4461,12 +4598,38 @@ uint64_t VrrTimingController::readinessCeilingUs() const
     return std::min(m_Parameters.readinessCeilingUs, m_SourcePeriodUs);
 }
 
+void VrrTimingController::updateUnlatchedGuard(const CadenceObservation& cadence)
+{
+    // Count only delay the base guard would add to consecutive source frames.
+    // A short source interval cannot charge more than the guard itself. A
+    // longer interval repays the excess, and a broken RTP sequence starts over.
+    const uint64_t paddedPeriodUs = saturatingAdd(m_DisplayPeriodUs, m_ConfiguredBaseGuardUs);
+    if (!cadence.usedRtpTimestamp || !cadence.eligible || cadence.phaseDiscontinuity || cadence.frameDelta != 1) {
+        m_UnlatchedGuardDebtUs = 0;
+    }
+    else if (cadence.intervalUs < paddedPeriodUs) {
+        const uint64_t addedUs = std::min(m_ConfiguredBaseGuardUs, paddedPeriodUs - cadence.intervalUs);
+        m_UnlatchedGuardDebtUs = std::min(m_DisplayPeriodUs, saturatingAdd(m_UnlatchedGuardDebtUs, addedUs));
+    }
+    else {
+        m_UnlatchedGuardDebtUs -= std::min(m_UnlatchedGuardDebtUs, cadence.intervalUs - paddedPeriodUs);
+    }
+
+    // Once padding alone would displace a whole frame, spend only the spare
+    // time in the fitted cadence. Keep any guard raised by an actual deficit.
+    const uint64_t slackUs = m_SourcePeriodUs - std::min(m_SourcePeriodUs, m_DisplayPeriodUs);
+    const uint64_t baseUs = m_UnlatchedGuardDebtUs == m_DisplayPeriodUs ?
+        std::min(m_ConfiguredBaseGuardUs, slackUs) : m_ConfiguredBaseGuardUs;
+    m_GuardUs = m_GuardUs > m_BaseGuardUs ? std::max(m_GuardUs, baseUs) : baseUs;
+    m_BaseGuardUs = baseUs;
+}
+
 uint64_t VrrTimingController::guardCeilingUs() const
 {
     const uint64_t sourceSlackUs = m_SourcePeriodUs > m_DisplayPeriodUs ?
         m_SourcePeriodUs - m_DisplayPeriodUs : 0;
     return std::max(
-        m_BaseGuardUs,
+        m_ConfiguredBaseGuardUs,
         std::min(m_Parameters.maximumAdaptiveGuardUs, sourceSlackUs));
 }
 

@@ -429,6 +429,21 @@ void configureSignalHandlers()
 
 int main(int argc, char *argv[])
 {
+#ifdef MOONLIGHT_FLATPAK_BUILD
+    const QByteArray savedPreload = qgetenv("MOONLIGHT_FLATPAK_SAVED_PRELOAD");
+    if (!savedPreload.isNull()) {
+        // The Gamescope launcher has already loaded the compatible C++ runtime.
+        // Restore the inherited setting before any subprocess can use it.
+        if (savedPreload.isEmpty()) {
+            qunsetenv("LD_PRELOAD");
+        }
+        else {
+            qputenv("LD_PRELOAD", savedPreload.mid(1));
+        }
+        qunsetenv("MOONLIGHT_FLATPAK_SAVED_PRELOAD");
+    }
+#endif
+
     if (argc == 2 && strcmp(argv[1], "--lz4-license") == 0) {
         QFile file(QStringLiteral(":/licenses/LZ4.txt"));
         if (!file.open(QIODevice::ReadOnly)) return 1;
@@ -516,6 +531,9 @@ int main(int argc, char *argv[])
     SDL_LogSetOutputFunction(sdlLogToDiskHandler, nullptr);
 #endif
     qInstallMessageHandler(qtLogToDiskHandler);
+#ifdef MOONLIGHT_PACKAGE_SOURCE
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Moonlight package source: " MOONLIGHT_PACKAGE_SOURCE);
+#endif
     if (!asyncLogWriterStarted) {
         qWarning("Could not start the log writer. Logging will be synchronous.");
     }
@@ -809,6 +827,17 @@ int main(int argc, char *argv[])
         SDL_SetHint("SDL_VIDEO_WAYLAND_MODE_SCALING", "aspect");
     }
 
+#ifdef Q_OS_LINUX
+    // The Gamescope WSI layer uses an XWayland window and forwards Vulkan
+    // presentation to Gamescope. An explicitly selected Qt backend still wins.
+    if (WMUtils::isGamescopeDesktop() && qgetenv("ENABLE_GAMESCOPE_WSI") == "1" &&
+            qgetenv("DISABLE_GAMESCOPE_WSI") != "1" &&
+            !qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY") &&
+            !qEnvironmentVariableIsEmpty("DISPLAY") &&
+            !qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "xcb");
+    }
+#endif
     QGuiApplication app(argc, argv);
 
 #ifdef Q_OS_DARWIN

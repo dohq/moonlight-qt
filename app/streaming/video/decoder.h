@@ -68,6 +68,7 @@ typedef struct _VIDEO_STATS {
     uint32_t framesWithHostProcessingLatency;  // low-res from RTP
     uint64_t totalReassemblyTimeUs;            // high-res (1us)
     uint64_t totalDecodeTimeUs;                // high-res (1us)
+    uint64_t totalDecodeHoldTimeUs;            // deliberate pre-decode pacing wait
     uint64_t totalDecodeQueueTimeUs;           // high-res (1us), part of totalDecodeTimeUs
     uint64_t totalClientProcessingTimeUs;      // high-res (1us)
     uint64_t totalQueuePacingTimeUs;           // high-res (1us)
@@ -92,9 +93,11 @@ typedef struct _DECODER_PARAMETERS {
     int height;
     int frameRate;
     bool enableVsync;
-    bool enableFramePacing;
-    // VRR is an opt-in, session-snapshotted third pacing mode.
+    // The current output and renderer may qualify for native adaptive presentation.
     bool enableVrr;
+    // The VRR setting with V-Sync: the display follows each submission. When
+    // false with V-Sync, presentation is synchronized to fixed refreshes.
+    bool vrrDisplay = false;
     bool ultraLowLatencyVrr = false;
     // Select the VRR-capable renderer without activating VRR presentation.
     // Used by the startup probe so negotiated color policy matches playback.
@@ -134,6 +137,7 @@ public:
     virtual ~IVideoDecoder() {}
     virtual bool initialize(PDECODER_PARAMETERS params) = 0;
     virtual bool isHardwareAccelerated() = 0;
+    virtual bool probeNativePresentation(bool, bool) const { return false; }
     virtual bool isAlwaysFullScreen() = 0;
     virtual bool isHdrSupported() = 0;
     virtual int getDecoderCapabilities() = 0;

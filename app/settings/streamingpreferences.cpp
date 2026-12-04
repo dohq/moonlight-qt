@@ -1,5 +1,5 @@
 #include "streamingpreferences.h"
-#include "streaming/video/pyrowave/pyrowavebitrate.h"
+#include "streaming/video/pyrowave/pyrowavecalibrationpolicy.h"
 #include "utils.h"
 #include "streaming/vrrratepolicy.h"
 #include "diagnostics/diagnosticcapture.h"
@@ -27,11 +27,11 @@
 #define SER_HEIGHT "height"
 #define SER_FPS "fps"
 #define SER_BITRATE "bitrate"
-#define SER_UNLOCK_BITRATE "unlockbitrate"
 #define SER_AUTOADJUSTBITRATE "autoadjustbitrate"
 #define SER_FULLSCREEN "fullscreen"
 #define SER_VSYNC "vsync"
 #define SER_ENABLEVRR "enablevrr"
+#define SER_BENQ_GR10_RESTART "benqgr10vrrrestart"
 #define SER_VRRLATENCYFIX "vrrlatencyfix"
 #define SER_VRRLATENCYMODE "vrrlatencymode"
 #define SER_VRRTIMINGPRESETREVISION "vrrtimingpresetrevision"
@@ -54,6 +54,7 @@
 #define SER_STARTWINDOWED "startwindowed"
 #define SER_FRAMEPACING "framepacing"
 #define SER_CONNWARNINGS "connwarnings"
+#define SER_STEAMOVERLAYWARNING "steamperformanceoverlaywarning"
 #define SER_HIDEVRRBUFFERWARNINGS "hidevrrbufferwarnings"
 #define SER_CONFWARNINGS "confwarnings"
 #define SER_UIDISPLAYMODE "uidisplaymode"
@@ -159,12 +160,14 @@ void StreamingPreferences::reload()
     width = settings.value(SER_WIDTH, 1280).toInt();
     height = settings.value(SER_HEIGHT, 720).toInt();
     fps = settings.value(SER_FPS, 60).toInt();
+    fpsPreset = static_cast<FpsPreset>(settings.value("fpspreset", LegacyFpsPreset).toInt());
+    customFps = settings.value("customfps", false).toBool();
     enableYUV444 = settings.value(SER_YUV444, false).toBool();
     bitrateKbps = settings.value(SER_BITRATE, getDefaultBitrate(width, height, fps, enableYUV444)).toInt();
-    unlockBitrate = settings.value(SER_UNLOCK_BITRATE, false).toBool();
     autoAdjustBitrate = settings.value(SER_AUTOADJUSTBITRATE, true).toBool();
     enableVsync = settings.value(SER_VSYNC, true).toBool();
     enableVrr = settings.value(SER_ENABLEVRR, false).toBool();
+    savedBelowRefresh = enableVrr;
     ultraLowLatencyVrr = settings.value("ultralowlatencyvrr", false).toBool();
     // DXGI queue admission is automatic when the fallback chain supports it.
     settings.remove(QStringLiteral("experimentaldxgiwaitable"));
@@ -229,7 +232,7 @@ void StreamingPreferences::reload()
         }
         settings.setValue(SER_VRRTIMINGPRESETREVISION, CURRENT_VRR_TIMING_PRESET_REVISION);
     }
-    smoothVrrFrameTiming = settings.value(SER_SMOOTHVRRFRAMETIMING, true).toBool();
+    smoothVrrFrameTiming = settings.value(SER_SMOOTHVRRFRAMETIMING, settings.value(SER_FRAMEPACING, true)).toBool();
     settings.remove("absorbvrrmicrostutter");
     highPerformanceGpuPower = settings.value(SER_HIGHPERFORMANCEGPUPOWER, false).toBool();
     traceVrrFrames = settings.value(SER_TRACEVRRFRAMES, false).toBool();
@@ -241,8 +244,8 @@ void StreamingPreferences::reload()
     quitAppAfter = settings.value(SER_QUITAPPAFTER, false).toBool();
     absoluteMouseMode = settings.value(SER_ABSMOUSEMODE, false).toBool();
     absoluteTouchMode = settings.value(SER_ABSTOUCHMODE, true).toBool();
-    framePacing = settings.value(SER_FRAMEPACING, false).toBool();
     connectionWarnings = settings.value(SER_CONNWARNINGS, true).toBool();
+    steamPerformanceOverlayWarning = settings.value(SER_STEAMOVERLAYWARNING, true).toBool();
     hideVrrBufferWarnings = settings.value(SER_HIDEVRRBUFFERWARNINGS, false).toBool();
     configurationWarnings = settings.value(SER_CONFWARNINGS, true).toBool();
     richPresence = settings.value(SER_RICHPRESENCE, true).toBool();
@@ -278,6 +281,9 @@ void StreamingPreferences::reload()
                                                   static_cast<int>(AudioConfig::AC_STEREO)).toInt());
     videoCodecConfig = static_cast<VideoCodecConfig>(settings.value(SER_VIDEOCFG,
                                                   static_cast<int>(VideoCodecConfig::VCC_AUTO)).toInt());
+    if (autoAdjustBitrate && videoCodecConfig == VCC_FORCE_PYROWAVE) {
+        bitrateKbps = getDefaultPyroWaveBitrate(width, height, fps, enableYUV444, enableHdr);
+    }
     // Retired optional transports must not be restored by old settings.
     settings.remove("pyrowavecompression");
     settings.remove("pyrowavehybrid");
@@ -445,6 +451,19 @@ QString StreamingPreferences::getSuffixFromLanguage(StreamingPreferences::Langua
     }
 }
 
+bool StreamingPreferences::benqGr10VrrRestart() const
+{
+    return QSettings().value(SER_BENQ_GR10_RESTART, false).toBool();
+}
+
+void StreamingPreferences::setBenqGr10VrrRestart(bool enabled)
+{
+    if (enabled != benqGr10VrrRestart()) {
+        QSettings().setValue(SER_BENQ_GR10_RESTART, enabled);
+        emit benqGr10VrrRestartChanged();
+    }
+}
+
 void StreamingPreferences::save()
 {
     QSettings settings;
@@ -452,8 +471,9 @@ void StreamingPreferences::save()
     settings.setValue(SER_WIDTH, width);
     settings.setValue(SER_HEIGHT, height);
     settings.setValue(SER_FPS, fps);
+    settings.setValue("fpspreset", static_cast<int>(fpsPreset));
+    settings.setValue("customfps", customFps);
     settings.setValue(SER_BITRATE, bitrateKbps);
-    settings.setValue(SER_UNLOCK_BITRATE, unlockBitrate);
     settings.setValue(SER_AUTOADJUSTBITRATE, autoAdjustBitrate);
     settings.setValue(SER_VSYNC, enableVsync);
     settings.setValue(SER_ENABLEVRR, enableVrr);
@@ -479,8 +499,8 @@ void StreamingPreferences::save()
     settings.setValue(SER_QUITAPPAFTER, quitAppAfter);
     settings.setValue(SER_ABSMOUSEMODE, absoluteMouseMode);
     settings.setValue(SER_ABSTOUCHMODE, absoluteTouchMode);
-    settings.setValue(SER_FRAMEPACING, framePacing);
     settings.setValue(SER_CONNWARNINGS, connectionWarnings);
+    settings.setValue(SER_STEAMOVERLAYWARNING, steamPerformanceOverlayWarning);
     settings.setValue(SER_HIDEVRRBUFFERWARNINGS, hideVrrBufferWarnings);
     settings.setValue(SER_CONFWARNINGS, configurationWarnings);
     settings.setValue(SER_RICHPRESENCE, richPresence);
@@ -585,7 +605,7 @@ QStringList StreamingPreferences::getMicDevices() const
     return names;
 }
 
-QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRates, int fpsLimit) const
+QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRates, bool belowRefresh) const
 {
     std::vector<int> rates;
     rates.reserve(refreshRates.size());
@@ -597,13 +617,7 @@ QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRate
         }
     }
 
-#ifdef Q_OS_WIN
-    const bool windowsVrrEnabled = enableVsync && enableVrr;
-#else
-    const bool windowsVrrEnabled = false;
-#endif
-    const std::vector<VrrFpsChoice> choices =
-        VrrRatePolicy::buildChoices(rates, fps, windowsVrrEnabled, fpsLimit);
+    const auto choices = VrrRatePolicy::buildChoices(rates, fps, belowRefresh);
     QVariantList result;
     for (const VrrFpsChoice& choice : choices) {
         QVariantMap item;
@@ -614,9 +628,6 @@ QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRate
         case VrrFpsChoiceKind::Fixed:
             item.insert("kind", "fixed");
             break;
-        case VrrFpsChoiceKind::LowLatencyVrr:
-            item.insert("kind", "low-latency-vrr");
-            break;
         case VrrFpsChoiceKind::Custom:
             item.insert("kind", "custom");
             break;
@@ -625,11 +636,33 @@ QVariantList StreamingPreferences::getFpsChoices(const QVariantList& refreshRate
         result.append(item);
     }
 
+    if (customFps && std::none_of(choices.begin(), choices.end(), [](const auto& choice) {
+            return choice.kind == VrrFpsChoiceKind::Custom;
+        })) {
+        result.append(QVariantMap{{"video_fps", QString::number(fps)}, {"is_custom", true}, {"kind", "custom"}});
+    }
     return result;
+}
+
+bool StreamingPreferences::isMaximumFpsPreset(int selectedFps, int refreshHz) const
+{
+    return refreshHz > 1 && selectedFps == (enableVrr ? VrrRatePolicy::vrrRateForRefresh(refreshHz) : refreshHz);
+}
+
+int StreamingPreferences::resolvePresetFps(int selectedFps, int refreshHz) const
+{
+    if (customFps || refreshHz < 2 || fpsPreset == ExplicitFpsPreset) return selectedFps;
+    const int below = VrrRatePolicy::vrrRateForRefresh(refreshHz);
+    if (fpsPreset == LegacyFpsPreset && selectedFps != refreshHz &&
+            !(savedBelowRefresh && selectedFps == below)) return selectedFps;
+    return enableVrr && below > 0 ? below : refreshHz;
 }
 
 int StreamingPreferences::fpsAfterVrrToggle(int refreshHz, bool enabled) const
 {
+    if (fpsPreset == MaximumFpsPreset && refreshHz > 1) {
+        return enabled ? VrrRatePolicy::vrrRateForRefresh(refreshHz) : refreshHz;
+    }
     return VrrRatePolicy::rateAfterVrrToggle(fps, refreshHz, enabled);
 }
 
@@ -691,8 +724,7 @@ int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool
 
 int StreamingPreferences::getDefaultPyroWaveBitrate(int width, int height, int fps, bool yuv444, bool hdr)
 {
-    // Match the author recommendation shown by calibration without running it.
-    return pyroWaveRecommendedKbps(width, height, fps, yuv444, hdr);
+    return PyroWaveCalibration::defaultWireKbps(width, height, fps, yuv444, hdr);
 }
 
 void StreamingPreferences::applyVrrPreset(int mode)
@@ -836,5 +868,6 @@ StreamingPreferences::StreamVideoSettings StreamingPreferences::videoSettingsFor
         overrides.value(QStringLiteral("bitrateKbps"), bitrateKbps).toInt(),
         overrides.value(QStringLiteral("hdr"), enableHdr).toBool(),
         overrides.contains(QStringLiteral("bitrateKbps")),
+        overrides.contains(QStringLiteral("fps")),
     };
 }

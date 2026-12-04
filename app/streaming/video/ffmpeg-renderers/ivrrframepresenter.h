@@ -40,6 +40,7 @@ enum class VrrNativePresentationBackend : uint8_t {
     Vulkan = 2,
     Composition = 3,
     Metal = 4,
+    BufferedRenderer = 5, // CPU handoff. Native result and display identity are unavailable.
 };
 
 // Observation-only D3DKMT raster sample bracketed on the Moonlight clock.
@@ -223,6 +224,8 @@ struct VrrPresentFeedback {
     uint64_t submissionIdQueryStartUs = 0;
     uint64_t submissionIdQueryEndUs = 0;
     bool latchSampleValid = false;
+    bool captureTimingDiscontinuity = false;
+    bool captureDisplayIsNested = false;
     Vrr13::PresentationTimeKind latchTimeKind = Vrr13::PresentationTimeKind::Unavailable;
     uint64_t latchSubmissionId = 0;
     uint64_t latchTimeUs = 0;
@@ -323,6 +326,7 @@ struct VrrPresentFeedback {
 // preparation so swapchain-based backends can select the mode before acquiring
 // an image. Backends must advertise latch support only when they honor it.
 struct VrrPresentRequest {
+    uint64_t captureStartHostUs = 0;
     bool latchedPresentation = false;
     bool collectDiagnostics = false;
     // Zero retains the immediate path. A supported native backend accepts
@@ -357,6 +361,8 @@ struct VrrPrepareResult {
     VrrPresentFeedback feedback;
 };
 
+enum class VrrCompositorCadence { Disabled, WaylandFrameCallback, GamescopeFifo };
+
 class IVrrFramePresenter {
 public:
     virtual ~IVrrFramePresenter() = default;
@@ -379,6 +385,10 @@ public:
 
     // Join preparation before renderer teardown. Must also cancel queued work.
     virtual void stopFramePreparation() {}
+    virtual void finishOnWorkerThread() {}
+    // A cancelled combined render/present never touched the source. Keep the
+    // last successful source alive until the next actual render completes.
+    virtual bool readsSourceOnlyAtPresent() const { return false; }
 
     // Thread-safe interruption only: do not acquire rendering locks or release
     // resources. Called before joining the worker, and on window transitions.
@@ -403,12 +413,32 @@ public:
 
     virtual bool supportsScheduledPresentation() const { return false; }
     virtual bool supportsUltraLowLatencyVrr() const { return false; }
+    // Pre-launch query on the selected renderer and output. Playback rechecks its real window.
+    virtual bool probeNativePresentation(bool /*allowTearing*/, bool /*borderless*/) { return false; }
+    virtual bool probeUltraLowLatencyVrr() const { return false; }
 
     virtual bool supportsGapRefresh() const { return false; }
     // Called by the idle pacing worker. Reuse only previously displayed
     // content, and leave decoded-frame admission and display targets alone.
     virtual void refreshDisplayedFrame(uint64_t /*priorId*/, uint64_t /*nextSlotUs*/,
                                        uint64_t /*periodUs*/) {}
+
+    // A refresh-paced compositor provides both admission and display cadence.
+    virtual VrrCompositorCadence compositorCadence() const { return VrrCompositorCadence::Disabled; }
+
+    // A presenter with an offscreen target can prepare the next frame during
+    // the preceding native present. The worker still waits for admission
+    // before entering the next presentation call.
+    virtual bool canPrepareBeforeFrameAdmission() const { return false; }
+
+    // Bounded so the worker can service shutdown and display changes.
+    virtual bool waitForFrameAdmission() { return true; }
+
+    // Optional capture-overlay estimate, collected outside the measured Present call.
+    virtual void collectCaptureEstimate(VrrPresentFeedback&) {}
+
+    // Retain only the newest decoded frame that the pacing worker has not claimed.
+    virtual bool keepsNewestQueuedFrame() const { return false; }
 
     // Invalidate native queued deadlines on suspension or a display epoch.
     // This must not submit a replacement image.
